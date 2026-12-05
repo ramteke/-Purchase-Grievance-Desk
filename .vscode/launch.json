@@ -1,0 +1,9 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {"name": "Grievance Dashboard :8000", "type": "debugpy", "request": "launch", "module": "app.run_app", "console": "integratedTerminal", "justMyCode": true},
+    {"name": "Backend Simulator :8001", "type": "debugpy", "request": "launch", "module": "app.run_backend", "console": "integratedTerminal", "justMyCode": true},
+    {"name": "Run both local services", "type": "debugpy", "request": "launch", "module": "app.run_backend", "console": "integratedTerminal", "justMyCode": true}
+  ],
+  "compounds": [{"name": "Grievance System (both services)", "configurations": ["Backend Simulator :8001", "Grievance Dashboard :8000"]}]
+}
