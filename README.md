@@ -1,6 +1,10 @@
 # Purchase Grievance System
 
-A local investigation and recommendation simulation for retail purchase complaints. It verifies evidence through a separate conventional REST backend and never executes refunds, reserves stock, or commits replacement orders.
+An **Agentic AI–powered intelligence and decision-support layer** for the retail purchase grievance management ecosystem. Moving beyond rigid, predefined decision trees, the system leverages contextual reasoning to interpret natural-language grievances, dynamically formulate investigative strategies, and orchestrate evidence gathering through established REST services. It continuously adapts its reasoning trajectory based on emerging evidence, proactively seeks clarification where ambiguity exists, and delivers transparent, auditable, and evidence-grounded recommendations.
+
+The architecture seamlessly integrates agentic intelligence with conventional enterprise services, maintaining a clear separation between reasoning and transactional authority. Existing backend services remain the authoritative sources for purchase records, business policies, eligibility criteria, and fulfilment estimates, while the AI agent serves as an adaptive investigation and decision-support orchestrator.
+
+By design, the system operates within a **governed, non-transactional execution boundary**, explicitly preventing autonomous financial or operational commitments, including refund execution, inventory reservation, and replacement order placement. This ensures enterprise-grade accountability, traceability, and operational control without compromising the flexibility of agentic reasoning.
 
 ## Run on Windows
 
