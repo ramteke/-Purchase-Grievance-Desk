@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import threading
 import time
 import uuid
@@ -10,7 +9,7 @@ from typing import Any
 
 from .evidence import authoritative_display, authoritative_message, validate_completion
 from .instructions import AGENT_INSTRUCTIONS
-from .providers import MockProvider, OpenAIProvider
+from .providers import OllamaProvider
 from ..integrations.rest_client import BackendClient
 from ..storage.store import CaseStore
 from ..integrations.tools import TOOL_DESCRIPTIONS, ToolRegistry
@@ -61,10 +60,12 @@ class GrievanceRuntime:
         if not lock.acquire(blocking=False):
             raise RuntimeError("This case is already being processed")
         started = time.monotonic()
+        validation_feedback: list[dict] = []
         try:
             case = self.store.get_case(case_id)
             if case is None:
                 raise KeyError(case_id)
+            previous_outcome = case.get("final")
             cumulative_elapsed_before_run = float(case["counters"].get("elapsed_seconds", 0))
             if not initial:
                 self.store.append_conversation(case_id, "user", message)
@@ -100,9 +101,10 @@ class GrievanceRuntime:
                     "selected_item": case["selected_item"],
                     "observations": observations,
                     "conversation": case["conversation"],
-                    "history": case["history"],
+                    "previous_outcome": previous_outcome,
                     "instructions": AGENT_INSTRUCTIONS,
                     "tool_descriptions": TOOL_DESCRIPTIONS,
+                    "validation_feedback": validation_feedback,
                 }
                 counters["model_turns"] = counters.get("model_turns", 0) + 1
                 self.store.update_case(case_id, counters=counters)
@@ -118,7 +120,7 @@ class GrievanceRuntime:
                     self.store.add_trace(case_id, "item_selected", "application", "Selected a verified invoice line item", {"sale_item_id": action.value.get("sale_item_id")})
                     continue
                 if action.kind == "tool":
-                    result = self._execute_tool(case_id, action, case)
+                    result = self._execute_tool(case_id, action, case, validation_feedback)
                     if result is None:
                         return self._terminal(case_id, "ESCALATED", "The investigative tool limit was reached.", ["Tool call or repeated operation limit reached"])
                     continue
@@ -145,15 +147,14 @@ class GrievanceRuntime:
                         self.store.update_case(case_id, counters=counters)
                         if counters["retries"] > self.settings.max_retries:
                             return self._terminal(case_id, "ESCALATED", "The model repeatedly produced an unsupported completion; this case needs staff review.", exc.issues)
-                        if hasattr(self.provider, "feedback"):
-                            self.provider.feedback(exc.issues)
+                        validation_feedback.append({"response_validation_issues": exc.issues})
                         continue
                 return self._terminal(case_id, "FAILED", "The model returned an unsupported action.", [f"Unknown action kind: {action.kind}"])
             return self._terminal(case_id, "ESCALATED", "The model-turn limit was reached.", ["Model-turn limit reached"])
         finally:
             lock.release()
 
-    def _execute_tool(self, case_id: str, action: Any, case: dict) -> dict | None:
+    def _execute_tool(self, case_id: str, action: Any, case: dict, validation_feedback: list[dict]) -> dict | None:
         call = action.value
         name = call.get("name")
         call_id = action.call_id or "call-" + uuid.uuid4().hex[:12]
@@ -165,8 +166,7 @@ class GrievanceRuntime:
             validate_tool_prerequisites(name, arguments, case["request"], case["selected_item"], observations)
         except ValidationError as exc:
             self.store.add_trace(case_id, "validation_failure", "application", "Tool call rejected before execution", {"tool_name": name, "call_id": call_id, "issues": exc.issues})
-            # Feed bounded errors back into live model continuation as a tool output.
-            self._append_tool_continuation(case_id, name, call_id, {"ok": False, "error": exc.issues})
+            validation_feedback.append({"tool_name": name, "issues": exc.issues})
             counters = self.store.get_case(case_id)["counters"]
             counters["retries"] = counters.get("retries", 0) + 1
             self.store.update_case(case_id, counters=counters)
@@ -203,20 +203,10 @@ class GrievanceRuntime:
         kind = {"get_purchase": "purchase", "get_product_details": "product", "get_previous_resolutions": "previous_resolutions", "check_eligibility": "eligibility", "find_fulfilment_options": "fulfilment"}.get(name, "unknown")
         self.store.add_observation(case_id, observation_id, kind, name, arguments, data, ok)
         self.store.add_operation(case_id, fingerprint, name, call_id, {"observation_id": observation_id, "ok": ok, "result": data})
-        self.store.add_trace(case_id, "tool_call", "application", f"Executed {name} through simulator REST", {"call_id": call_id, "arguments": arguments}, int((time.monotonic() - started) * 1000))
-        self._append_tool_continuation(case_id, name, call_id, {"observation_id": observation_id, "succeeded": ok, "result": data})
+        self.store.add_trace(case_id, "tool_call", "application", f"Executed {name} through local business-data REST service", {"call_id": call_id, "arguments": arguments}, int((time.monotonic() - started) * 1000))
         if name == "get_purchase" and ok:
             self._maybe_select_unambiguous(case_id)
         return {"observation_id": observation_id}
-
-    def _append_tool_continuation(self, case_id: str, name: str, call_id: str, result: dict) -> None:
-        if getattr(self.provider, "mode", "mock") == "openai":
-            case = self.store.get_case(case_id)
-            history = list(case["history"])
-            output_items = getattr(self.provider, "last_output_items", [])
-            history.extend(output_items)
-            history.append({"type": "function_call_output", "call_id": call_id, "output": json.dumps(result, ensure_ascii=False)})
-            self.store.update_case(case_id, history=history)
 
     def _maybe_select_unambiguous(self, case_id: str) -> None:
         case = self.store.get_case(case_id)
@@ -275,9 +265,9 @@ class GrievanceRuntime:
         self.store.update_case(case_id, selected_item=None if "invoice_id" in changed or "product_description" in changed else self.store.get_case(case_id)["selected_item"])
 
     def _terminal(self, case_id: str, status: str, message: str, issues: list[str]) -> dict:
-        from .providers import MockProvider
         final = {"case_id": case_id, "status": status, "message": message, "clarification": None,
-                 "findings": MockProvider._empty_findings(), "unresolved_issues": issues, "evidence_references": []}
+                 "findings": {"eligibility": None, "refund_assessment": None, "fulfilment_options": None, "delivery_feasibility": None},
+                 "unresolved_issues": issues, "evidence_references": []}
         self.store.update_case(case_id, status=status, final=final, pending_question=None)
         self.store.add_trace(case_id, "final_outcome", "application", message, {"status": status, "unresolved_issues": issues})
         return self._public_case(case_id)
@@ -293,6 +283,6 @@ class GrievanceRuntime:
 
 
 def make_provider(settings: Any) -> Any:
-    if settings.provider == "openai":
-        return OpenAIProvider(settings.openai_api_key, settings.openai_model)
-    return MockProvider()
+    if settings.provider == "test-harness":
+        return None
+    return OllamaProvider(settings.ollama_base_url, settings.ollama_model, settings.ollama_timeout_seconds)

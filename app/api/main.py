@@ -1,4 +1,4 @@
-"""FastAPI application and dashboard API for the local simulation."""
+"""FastAPI application and dashboard API using local Ollama inference."""
 
 from pathlib import Path
 from typing import Any
@@ -13,6 +13,7 @@ from ..agent.runtime import GrievanceRuntime, make_provider
 from ..integrations.rest_client import BackendClient
 from ..storage.store import CaseStore
 from ..contracts.validation import ValidationError
+from .. import test_harness
 
 settings = Settings.from_env()
 app_clock = FixedClock(parse_datetime(settings.demo_now))
@@ -47,18 +48,31 @@ def health() -> dict:
 
 @app.get("/api/config")
 def config() -> dict:
-    return {"provider": settings.provider, "mock_mode": settings.provider == "mock", "demo_timezone": "Asia/Kolkata"}
+    return {
+        "provider": settings.provider,
+        "model": settings.ollama_model if settings.provider == "ollama" else None,
+        "test_harness": settings.provider == "test-harness",
+        "example_count": len(test_harness.EXAMPLES) if settings.provider == "test-harness" else 0,
+        "demo_timezone": "Asia/Kolkata",
+    }
 
 
 @app.get("/api/scenarios")
 def scenarios() -> dict:
-    from ..simulator.fixtures import DEMO_SCENARIOS
-    return {"scenarios": DEMO_SCENARIOS}
+    return {"scenarios": test_harness.list_examples()}
 
 
 @app.post("/api/cases")
 async def create_case(request: Request) -> Any:
     body = await read_json_object(request)
+    if settings.provider == "test-harness":
+        example_id = body.get("example_id")
+        if not isinstance(example_id, str):
+            raise HTTPException(status_code=422, detail="Choose a preloaded example complaint in fast test-harness mode")
+        try:
+            return test_harness.create_case(store, example_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Test example not found") from exc
     try:
         return runtime.create_case(body.get("complaint"))
     except ValidationError as exc:
@@ -70,6 +84,16 @@ async def create_case(request: Request) -> Any:
 @app.post("/api/cases/{case_id}/messages")
 async def send_message(case_id: str, request: Request) -> Any:
     body = await read_json_object(request)
+    if settings.provider == "test-harness":
+        try:
+            message = body.get("message")
+            if not isinstance(message, str) or not message.strip():
+                raise ValidationError("message is required")
+            return test_harness.respond_to_case(store, case_id, message.strip())
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Case not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
         return runtime.message(case_id, body.get("message"))
     except KeyError as exc:

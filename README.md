@@ -1,105 +1,227 @@
 # Purchase Grievance System
 
-An **Agentic AI–powered intelligence and decision-support layer** for the retail purchase grievance management ecosystem. Moving beyond rigid, predefined decision trees, the system leverages contextual reasoning to interpret natural-language grievances, dynamically formulate investigative strategies, and orchestrate evidence gathering through established REST services. It continuously adapts its reasoning trajectory based on emerging evidence, proactively seeks clarification where ambiguity exists, and delivers transparent, auditable, and evidence-grounded recommendations.
+## What is a Purchase Grievance System?
 
-The architecture seamlessly integrates agentic intelligence with conventional enterprise services, maintaining a clear separation between reasoning and transactional authority. Existing backend services remain the authoritative sources for purchase records, business policies, eligibility criteria, and fulfilment estimates, while the AI agent serves as an adaptive investigation and decision-support orchestrator.
+A purchase grievance system helps a customer report a problem with something they bought—such as a faulty, damaged, missing, or incorrect item—and helps support staff investigate it. It gathers the relevant purchase and product details, checks prior resolutions and applicable policy, and assesses possible next steps such as a refund or replacement. In this project, the system uses an AI agent to coordinate that investigation, while application rules and local business-service data verify the facts. The result is a recommendation for review, not an automatically executed transaction.
 
-By design, the system operates within a **governed, non-transactional execution boundary**, explicitly preventing autonomous financial or operational commitments, including refund execution, inventory reservation, and replacement order placement. This ensures enterprise-grade accountability, traceability, and operational control without compromising the flexibility of agentic reasoning.
+A local, agentic decision-support demo for investigating purchase complaints. It uses Ollama for language understanding and agent decisions, a small REST backend for authoritative demo facts, and a dashboard/API for case management. It recommends what should happen; it does **not** issue refunds, reserve stock, or place orders.
 
-## Run on Windows
+This README is a guided tour: first run the system, then follow one complaint through the model, tools, REST services, validation, and persistence.
+
+## 1. What you are running
+
+Think of the application as four parts working together:
+
+| Part | In plain language |
+| --- | --- |
+| Dashboard and Grievance API | Where a person submits a complaint and reads the investigation. |
+| One AI agent | Reads the complaint, decides what information to check next, and makes a recommendation. |
+| Five tools | Let the agent ask the application to look up purchases, policy, prior resolutions, eligibility, and delivery options. |
+| Local demo backend | Supplies the seeded purchase and policy facts those tools look up. |
+
+Ollama runs the AI model on this computer. The app also makes a structured model call to extract details from each complaint; that is a step performed for the same agent workflow, not another agent. The app checks the agent’s work against the backend results and saves the case locally.
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant UI as Dashboard UI
+    participant API as Grievance API
+    participant Agent as Single Agent (runtime)
+    participant Ollama as Ollama model
+    participant Tools as Registered tools
+    participant Backend as Local REST backend
+
+    User->>UI: Enter complaint
+    UI->>API: Submit case
+    API->>Agent: Start investigation
+    Agent->>Ollama: Extract request details
+    Ollama-->>Agent: Structured complaint facts
+
+    loop Agent loop (resumes after each tool result or user reply)
+        Agent->>Ollama: Send request, conversation, and verified findings
+        Ollama-->>Agent: Choose a tool or return a response
+        alt Ollama chose a tool
+            Agent->>Agent: Validate tool name, arguments, and prerequisites
+            Agent->>Tools: Execute selected tool
+            Tools->>Backend: Call conventional REST endpoint
+            Backend-->>Tools: Return purchase, policy, or fulfilment facts
+            Tools-->>Agent: Record result as an observation
+        else Agent needs more information
+            Agent-->>API: Return clarification question
+            API-->>UI: Show question
+            User->>UI: Provide answer
+            UI->>API: Send reply for the same case
+            API->>Agent: Resume investigation with updated conversation
+        else Agent returns an outcome
+            Agent->>Agent: Check outcome against verified observations
+            Agent-->>API: Return validated recommendation
+            API-->>UI: Show recommendation
+        end
+    end
+```
+
+The backend is a local demo with sample purchase and policy data; it is not connected to a retailer. The model suggests what to check, the tools fetch the sample facts, and the app verifies the final recommendation against those facts. Case details and a step-by-step activity trace are saved locally. No refund or replacement is actually processed.
+
+## 2. Prerequisites and start-up (Windows PowerShell)
+
+Install Python 3.11 or newer. For live agent runs, install Ollama, download the configured model, and leave Ollama running. The default model is `qwen3:1.7b`.
 
 ```powershell
-py -3 -m venv .venv
+ollama pull qwen3:1.7b
+ollama list
+Invoke-RestMethod http://localhost:11434/api/tags
+```
+
+The Ollama desktop app commonly starts the local server automatically. Only run `ollama serve` if it is not already running; an “address already in use” error on port 11434 means another Ollama server already owns the port.
+
+From the project folder, create and activate a virtual environment and install dependencies. Run each command on its own line:
+
+```powershell
+python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-Copy-Item .env.example .env
-python -m app.run_backend
 ```
 
-In a second PowerShell terminal, activate the same environment and run:
+If PowerShell blocks activation, allow it for just the current terminal with `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, then activate again. To leave the environment later, run `deactivate`.
+
+Start the local business-data REST simulator in PowerShell terminal 1:
 
 ```powershell
-. ./.venv/Scripts/Activate.ps1
-python -m app.run_app
-```
-
-Open <http://127.0.0.1:8000>. The backend simulator listens on <http://127.0.0.1:8001>. Python 3.11 or newer is required.
-
-## Run on Bash
-
-```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-cp .env.example .env
 python -m app.run_backend
 ```
 
-In a second terminal:
+In terminal 2, activate the environment if needed and start the dashboard and grievance API:
 
-```bash
-source .venv/bin/activate
+```powershell
+.\.venv\Scripts\Activate.ps1
 python -m app.run_app
 ```
 
-## Components
+Open <http://127.0.0.1:8000>. The app and simulator bind to localhost. Keep Ollama, the backend, and the dashboard process running while testing. Stop either Python server with `Ctrl+C` in its own terminal.
 
-- `app/api/main.py`: FastAPI dashboard API and static dashboard hosting.
-- `app/agent/`: request extraction, developer instructions, model providers, execution runtime, and evidence checks.
-- `app/contracts/`: handwritten JSON schemas and explicit Python validation.
-- `app/core/`: environment configuration and injectable clocks.
-- `app/integrations/`: exactly five registered tools and the `urllib.request` client to port 8001.
-- `app/simulator/`: conventional backend simulator, fixtures, policy, and isolated failure injection.
-- `app/storage/`: SQLite case, continuation, observation, counters, findings, and trace persistence.
-- `app/static/`: plain HTML, CSS, and JavaScript dashboard.
+## 3. Follow a complaint through the system
 
-## Providers
+Try this seeded example in the dashboard:
 
-`GRIEVANCE_PROVIDER=mock` is the default, deterministic, and offline. The dashboard labels this mode. It substitutes model decisions but uses the same extraction/runtime validation, REST wrappers, simulator, persistence, and completion evidence checks.
+> The headphones on invoice INV-4821 do not work. I want a replacement, quantity 1, delivered to 12 MG Road before 2025-06-13 at 17:00.
 
-For live calls, set `GRIEVANCE_PROVIDER=openai`, `OPENAI_API_KEY`, and `OPENAI_MODEL`. No model ID is assumed. Live mode uses the official OpenAI Python SDK Responses API: request extraction is a structured-output call; the resolution agent uses native function calling with parallel calls disabled. Missing configuration or a live API failure is surfaced; the app does not fall back to mock mode. Live API connectivity was not verified as it requires a user-provided key and configured model.
+Here is the short version of what happens:
 
-Responses continuation retains returned output items and associates every function result with its `call_id`. See the official OpenAI documentation for [function calling](https://developers.openai.com/api/docs/guides/function-calling), [structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs), and [migrating to Responses](https://developers.openai.com/api/docs/guides/migrate-to-responses).
+1. **You describe the problem.** For example, say an item on an invoice is broken and ask for a replacement.
+2. **The model identifies the details.** It extracts the invoice, item, requested remedy, quantity, and any delivery requirements. If something important is missing, the agent can ask you a question.
+3. **The agent investigates.** It chooses which of its five tools to use. The app runs the chosen tool against the local demo backend and gives the result back to the agent.
+4. **The agent decides what to check next.** It may use another tool, ask you for clarification, or prepare its recommendation based on what it has learned.
+5. **The app checks and saves the result.** It verifies that conclusions are supported by the backend facts, then saves the case and investigation trace locally.
 
-## Demo policy and data
+That choose-a-tool, receive-a-result, choose-again cycle is what makes the live Ollama path agentic. The optional fast test harness skips the model and tools, so it is only for checking the dashboard—not the investigation.
 
-The simulator policy is intentionally configurable in `app/simulator/backend.py`: paid purchase required, a 30-day window, replacement support by product, manual inspection where required, and refund calculation in integer paise. The demo clock defaults to 2025-06-09 09:00 Asia/Kolkata (`DEMO_NOW`) so fixture outcomes stay reproducible. Change it in the environment for another simulation instant.
+## 4. Tool registration: five investigative tools
 
-Choose the dashboard’s demo scenarios for eligible and ambiguous replacements, missing/corrected invoice, multiple matching items, vague deadline, prior partial replacement, outside-window request, manual review, unavailable/late stock, refund assessment, or transient/persistent service failure. Failure injection is contained in the simulator; `POST /demo/failures` accepts `{"invoice_id":"INV-4821","failures":1}` on port 8001.
+Tool schemas and model-facing parameter definitions live in `app/contracts/schemas.py`. Human-readable tool descriptions are in `TOOL_DESCRIPTIONS`, and the callable name-to-handler mapping is registered in `ToolRegistry` in `app/integrations/tools.py`. `OllamaProvider.next_action` converts those schema/description pairs into Ollama function-tool definitions. When the model returns a function call, the runtime resolves the name through `ToolRegistry`, validates the arguments and prerequisites, and invokes the handler.
 
-## API
+| Registered tool | What it investigates | Simulator endpoint |
+| --- | --- | --- |
+| `get_purchase` | Payment state and purchased line items for the requested invoice | `GET /purchases?invoice_id=...` |
+| `get_product_details` | Product policy/details for the product on the verified selected line item | `GET /products?product_id=...` |
+| `get_previous_resolutions` | Prior returns/replacements for the invoice and selected line item | `GET /resolutions?invoice_id=...&sale_item_id=...` |
+| `check_eligibility` | Demo policy assessment: eligible, ineligible, or manual review; may return a refund assessment | `POST /eligibility/check` |
+| `find_fulfilment_options` | Stock quantities and estimated delivery times for replacement | `POST /fulfilment/options` |
 
-- `POST /api/cases` with `{"complaint":"..."}`
-- `POST /api/cases/{case_id}/messages` with `{"message":"..."}`
-- `GET /api/cases`
-- `GET /api/cases/{case_id}`
-- `GET /api/cases/{case_id}/trace`
-- `GET /health` on both services; `/api/docs` shows the application routes.
+Prerequisites are enforced in application code. For example, a sale-item ID must come from a successful purchase lookup; eligibility requires the relevant verified item and request facts; and fulfilment requires a verified product and replacement request. Repeated operations, tool calls, retries, model turns, and cumulative elapsed time are bounded by runtime settings. Tool outputs are recorded even when unsuccessful so the trace can explain what happened, but failed outputs cannot support successful completion claims.
 
-Case records survive application restarts in `runtime/grievance.db`. The dashboard renders user and backend text as text content, not HTML. Trace entries show operational summaries and inputs/results, not hidden model reasoning.
+## 5. Conventional REST endpoints
 
-## Sample conversation
+There are two local HTTP services. The **Grievance API** is the app’s user-facing API on port 8000. The **Conventional Backend Simulator** is the seeded business-data service on port 8001, used by the tools. These are separate from Ollama, which listens on port 11434.
 
-Complaint: “The headphones on invoice INV-4821 don't work. The customer wants a replacement delivered before Friday.”
+### Grievance API (`http://127.0.0.1:8000`)
 
-The application requests an exact date and cutoff time (and an address if absent). Reply with, for example, “Friday 13 June 2025 at 5 PM, deliver to 12 MG Road.” The investigation then checks purchase, product, previous resolutions, policy eligibility, and stock/delivery estimates through the simulator. Its final status is a recommendation, never a transaction confirmation.
+| Method and path | Purpose |
+| --- | --- |
+| `GET /` | Dashboard |
+| `GET /health` or `GET /api/health` | App health and provider mode |
+| `GET /api/config` | Active provider/model configuration |
+| `GET /api/scenarios` | List the 100 example complaints |
+| `POST /api/cases` | Start a live investigation with `{"complaint":"..."}`; in test-harness mode, select an `example_id` instead |
+| `POST /api/cases/{case_id}/messages` | Send a reply/clarification as `{"message":"..."}` |
+| `GET /api/cases` | List persisted cases |
+| `GET /api/cases/{case_id}` | Read one case |
+| `GET /api/cases/{case_id}/trace` | Read trace events and tool observations |
+| `GET /api/docs` | Interactive OpenAPI docs for this API |
 
-## Try these demo scenarios
+For example, in PowerShell with the app running:
 
-In mock mode, use the built-in scenarios below rather than inventing invoice numbers. You can select them in the dashboard, or copy a complaint into the entry box. The simulator only contains these seeded invoices and products.
+```powershell
+$case = Invoke-RestMethod -Method Post `
+  -Uri http://127.0.0.1:8000/api/cases `
+  -ContentType 'application/json' `
+  -Body (@{ complaint = 'The headphones on invoice INV-4821 do not work. I want a replacement, quantity 1, delivered to 12 MG Road before 2025-06-13 at 17:00.' } | ConvertTo-Json)
+$case
+Invoke-RestMethod "http://127.0.0.1:8000/api/cases/$($case.case_id)/trace"
+```
 
-1. **Eligible replacement:** `The headphones on invoice INV-4821 do not work. I want a replacement, quantity 1, delivered to 12 MG Road before 2025-06-13 at 17:00.`
-2. **Multiple headphone models:** `The headphones on invoice INV-MULTI do not work. Please replace 1 and deliver to 12 MG Road by 2025-06-13 at 17:00.` If asked which item, reply `SI-MULTI-QUIETPRO` or `SI-MULTI-STUDIOMAX`.
-3. **Missing invoice:** `The headphones do not work. The customer wants a replacement.` Reply with `INV-4821` when asked.
-4. **Wrong invoice, then correction:** `The headphones on invoice INV-NOT-FOUND do not work. Replace 1 and deliver to 12 MG Road by 2025-06-13 at 17:00.` Correct it with `INV-4821`.
-5. **Ambiguous deadline:** `The headphones on invoice INV-4821 do not work. Replace 1 and deliver to 12 MG Road before Friday.` Clarify with an exact date/time, such as `by 2025-06-13 at 17:00`.
-6. **Prior partial replacement:** `Replace 2 headphones on invoice INV-PARTIAL and deliver them to 12 MG Road by 2025-06-13 at 17:00.`
-7. **Outside policy window:** `Refund 1 broken headphone on invoice INV-OLD.`
-8. **Manual inspection:** `Replace 1 broken headphone on invoice INV-INSPECT and deliver to 12 MG Road by 2025-06-13 at 17:00.`
-9. **No stock:** `Replace 1 broken headphone on invoice INV-NOSTOCK and deliver to 12 MG Road by 2025-06-13 at 17:00.`
-10. **Delivery too late:** `Replace 1 broken headphone on invoice INV-LATE and deliver to 12 MG Road by 2025-06-13 at 17:00.`
-11. **Refund assessment:** `Refund 1 broken headphone on invoice INV-REFUND.`
-12. **Temporary service failure and recovery:** `Replace 1 broken headphone on invoice INV-SVC-TRANSIENT and deliver to 12 MG Road by 2025-06-13 at 17:00.`
-13. **Persistent service failure:** `Replace 1 broken headphone on invoice INV-SVC-PERSISTENT and deliver to 12 MG Road by 2025-06-13 at 17:00.`
-14. **Unsupported completion rejected:** `Replace 1 broken headphone on invoice INV-UNSUPPORTED and deliver to 12 MG Road by 2025-06-13 at 17:00.` This deliberately demonstrates evidence validation rejecting an unsupported model claim.
-"# -Purchase-Grievance-Desk" 
+### Conventional Backend Simulator (`http://127.0.0.1:8001`)
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /health` | Simulator health and configured demo policy |
+| `GET /demo/scenarios` | Seeded simulator scenario descriptions |
+| `POST /demo/failures` | Configure simulated transient failures for a test invoice |
+| `GET /purchases?invoice_id=...` | Purchase/payment and line-item facts |
+| `GET /products?product_id=...` | Product policy and fulfilment facts |
+| `GET /resolutions?invoice_id=...&sale_item_id=...` | Prior resolution facts |
+| `POST /eligibility/check` | Evaluate demo eligibility and refund assessment |
+| `POST /fulfilment/options` | Return stock/delivery estimates without reserving stock |
+
+The simulator uses seeded in-process fixtures and a demo clock/policy. It is designed to exercise the agent-to-tool-to-REST pattern, not to represent a production retailer’s systems.
+
+## 6. Configuration and the fast harness
+
+The default provider is live local Ollama. Configuration is read when the app starts, so stop and restart the app after changing environment variables. Common settings:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GRIEVANCE_PROVIDER` | `ollama` | `ollama` for real model/tool orchestration; `test-harness` for scripted UI checks |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Local Ollama server |
+| `OLLAMA_MODEL` | `qwen3:1.7b` | Model used for extraction and agent actions |
+| `OLLAMA_TIMEOUT_SECONDS` | `180` | Per-model-call timeout |
+| `BACKEND_BASE_URL` | `http://127.0.0.1:8001` | Conventional simulator base URL |
+| `APP_DATABASE_PATH` | `./runtime/grievance.db` | SQLite database path |
+| `MAX_MODEL_TURNS` | `18` | Model actions allowed per case |
+| `MAX_TOOL_CALLS` | `24` | Tool calls allowed per case |
+| `MAX_ELAPSED_SECONDS` | `300` | Cumulative processing time allowed per case |
+| `DEMO_NOW` | `2025-06-09T09:00:00+05:30` | Fixed demo time used by policy checks |
+
+The **Example complaint** menu has 100 prompts generated from seeded scenario families and wording variations. In the default Ollama mode, these prompts still go through real extraction, model-selected actions, registered tools, and the local simulator; they are not canned answers. To test only dashboard mechanics without waiting for inference, the explicit `test-harness` provider returns scripted responses and skips both Ollama and the backend. That mode is not an agent test and does not verify business facts.
+
+To start the fast harness in the dashboard terminal, stop the running app with `Ctrl+C` and use:
+
+```powershell
+$env:GRIEVANCE_PROVIDER = 'test-harness'
+python -m app.run_app
+```
+
+Return to the real local agent by restarting with:
+
+```powershell
+$env:GRIEVANCE_PROVIDER = 'ollama'
+python -m app.run_app
+```
+
+Environment variables set in a PowerShell terminal override values loaded from `.env`. The harness is opt-in; there is no automatic fallback from an Ollama error to a canned answer.
+
+## 7. Where to read the implementation
+
+- `app/agent/providers.py` — Ollama `/api/chat` requests, structured JSON extraction, and parsing of one model-selected tool call/action.
+- `app/agent/runtime.py` — the single agent loop, case resumption, tool execution, retries/limits, and persistence coordination.
+- `app/agent/instructions.py` — instructions for the resolution agent.
+- `app/agent/evidence.py` and `app/contracts/validation.py` — evidence-backed completion and runtime validation.
+- `app/contracts/schemas.py` — extraction, response, and tool argument schemas.
+- `app/integrations/tools.py` and `app/integrations/rest_client.py` — tool registration, handlers, and local HTTP client.
+- `app/api/main.py` — dashboard-facing Grievance API.
+- `app/simulator/backend.py` and `app/simulator/fixtures.py` — conventional REST simulator and seeded facts.
+- `app/storage/store.py` — SQLite cases, observations, counters, and trace.
+- `app/test_harness.py` — explicitly scripted fast UI/workflow test examples.
+
+## Safety boundary
+
+The model may investigate, ask for missing details, and recommend. Application validation decides whether the response can be accepted, based on verified observations. The simulator only returns demo facts and estimates. This application performs no refund, stock reservation, replacement order, or delivery commitment. No OpenAI API key, cloud model endpoint, or cloud sign-in is used.

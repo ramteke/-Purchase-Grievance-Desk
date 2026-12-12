@@ -24,9 +24,10 @@ def load_dotenv_file(path: str = ".env") -> None:
 
 @dataclass(frozen=True)
 class Settings:
-    provider: str = "mock"
-    openai_api_key: str | None = None
-    openai_model: str | None = None
+    provider: str = "ollama"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen3:1.7b"
+    ollama_timeout_seconds: float = 180.0
     database_path: str = "./runtime/grievance.db"
     backend_base_url: str = "http://127.0.0.1:8001"
     rest_timeout_seconds: float = 3.0
@@ -34,19 +35,20 @@ class Settings:
     max_tool_calls: int = 24
     max_retries: int = 2
     max_repeated_operations: int = 2
-    max_elapsed_seconds: float = 20.0
+    max_elapsed_seconds: float = 300.0
     demo_now: str = "2025-06-09T09:00:00+05:30"
 
     @classmethod
     def from_env(cls) -> "Settings":
         load_dotenv_file()
-        provider = os.getenv("GRIEVANCE_PROVIDER", "mock").strip().lower()
-        if provider not in {"mock", "openai"}:
-            raise ValueError("GRIEVANCE_PROVIDER must be mock or openai")
+        provider = os.getenv("GRIEVANCE_PROVIDER", "ollama").strip().lower()
+        if provider not in {"ollama", "test-harness"}:
+            raise ValueError("GRIEVANCE_PROVIDER must be ollama or test-harness")
         settings = cls(
             provider=provider,
-            openai_api_key=os.getenv("OPENAI_API_KEY") or None,
-            openai_model=os.getenv("OPENAI_MODEL") or None,
+            ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/"),
+            ollama_model=os.getenv("OLLAMA_MODEL", "qwen3:1.7b").strip(),
+            ollama_timeout_seconds=float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180")),
             database_path=os.getenv("APP_DATABASE_PATH", "./runtime/grievance.db"),
             backend_base_url=os.getenv("BACKEND_BASE_URL", "http://127.0.0.1:8001").rstrip("/"),
             rest_timeout_seconds=float(os.getenv("REST_TIMEOUT_SECONDS", "3")),
@@ -54,12 +56,7 @@ class Settings:
             max_tool_calls=int(os.getenv("MAX_TOOL_CALLS", "24")),
             max_retries=int(os.getenv("MAX_RETRIES", "2")),
             max_repeated_operations=int(os.getenv("MAX_REPEATED_OPERATIONS", "2")),
-            max_elapsed_seconds=float(os.getenv("MAX_ELAPSED_SECONDS", "20")),
+            max_elapsed_seconds=float(os.getenv("MAX_ELAPSED_SECONDS", "300")),
             demo_now=os.getenv("DEMO_NOW", "2025-06-09T09:00:00+05:30"),
         )
-        if provider == "openai":
-            if not settings.openai_api_key:
-                raise ValueError("OPENAI_API_KEY is required when GRIEVANCE_PROVIDER=openai")
-            if not settings.openai_model:
-                raise ValueError("OPENAI_MODEL is required when GRIEVANCE_PROVIDER=openai")
         return settings

@@ -1,6 +1,8 @@
 const $ = (id) => document.getElementById(id);
 let activeCaseId = null;
 let scenarios = [];
+let testHarness = false;
+let selectedExampleId = null;
 
 function safeText(value) {
   if (value === null || value === undefined || value === "") return "—";
@@ -35,8 +37,18 @@ async function api(path, options = {}) {
 async function initialize() {
   try {
     const [config, scenarioData] = await Promise.all([api("/api/config"), api("/api/scenarios")]);
-    $("providerBadge").textContent = config.mock_mode ? "MOCK · OFFLINE MODE" : `OPENAI · ${config.provider.toUpperCase()}`;
-    $("providerBadge").classList.toggle("live-mode", !config.mock_mode);
+    testHarness = Boolean(config.test_harness);
+    $("providerBadge").textContent = testHarness
+      ? `FAST TEST HARNESS · ${config.example_count} EXAMPLES`
+      : `OLLAMA · ${config.model || "LOCAL"}`;
+    $("providerBadge").classList.toggle("live-mode", !testHarness);
+    $("serviceLabel").textContent = testHarness ? "Canned responses · no model or backend calls" : "Local Ollama · local business data";
+    $("policyEyebrow").textContent = testHarness ? "TEST ONLY · NOT VERIFIED" : "RECOMMENDATION ONLY";
+    $("policyText").textContent = testHarness
+      ? "This mode returns scripted examples for fast UI/workflow checks. Results are canned, not purchase or policy decisions."
+      : "This desk investigates and recommends. It does not issue refunds, reserve stock, or place replacement orders.";
+    $("scenarioLabel").textContent = testHarness ? "Example complaint · canned response" : "Example complaint";
+    $("scenarioFooter").textContent = testHarness ? "100 canned examples · no inference" : "Business data · Asia/Kolkata";
     scenarios = scenarioData.scenarios || [];
     for (const scenario of scenarios) {
       const option = document.createElement("option");
@@ -62,7 +74,9 @@ async function refreshCases() {
 
 function showCompose() {
   activeCaseId = null;
+  selectedExampleId = null;
   $("caseSelect").value = "";
+  $("scenarioSelect").value = "";
   $("casePanel").classList.add("hidden");
   $("composePanel").classList.remove("hidden");
   $("complaintInput").focus();
@@ -71,9 +85,12 @@ function showCompose() {
 async function startCase() {
   const complaint = $("complaintInput").value.trim();
   if (!complaint) return toast("Enter a complaint to begin.");
+  if (testHarness && !selectedExampleId) return toast("Choose and load one of the preloaded examples first.");
   $("startCase").disabled = true;
   try {
-    const result = await api("/api/cases", { method: "POST", body: JSON.stringify({ complaint }) });
+    const payload = { complaint };
+    if (testHarness) payload.example_id = selectedExampleId;
+    const result = await api("/api/cases", { method: "POST", body: JSON.stringify(payload) });
     activeCaseId = result.case_id;
     await renderCase(result);
     await refreshCases();
@@ -197,7 +214,10 @@ function renderTrace(events) {
 
 function loadScenario() {
   const scenario = scenarios.find((item) => item.id === $("scenarioSelect").value);
-  if (scenario) $("complaintInput").value = scenario.complaint;
+  if (scenario) {
+    $("complaintInput").value = scenario.complaint;
+    selectedExampleId = scenario.id;
+  }
   $("composePanel").classList.remove("hidden");
   $("casePanel").classList.add("hidden");
 }
@@ -209,4 +229,10 @@ $("caseSelect").addEventListener("change", (event) => selectCase(event.target.va
 $("newCaseButton").addEventListener("click", showCompose);
 $("refreshCases").addEventListener("click", () => refreshCases().catch((error) => toast(error.message)));
 $("loadScenario").addEventListener("click", loadScenario);
+$("complaintInput").addEventListener("input", () => {
+  if (selectedExampleId) {
+    selectedExampleId = null;
+    $("scenarioSelect").value = "";
+  }
+});
 initialize();
