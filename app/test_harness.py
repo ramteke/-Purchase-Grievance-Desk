@@ -10,20 +10,8 @@ from .contracts.schemas import empty_request
 from .storage.store import CaseStore
 
 
-_WORDING_VARIANTS = (
-    "Please investigate this issue. ",
-    "The customer reports the following. ",
-    "Could you review this case? ",
-    "I need help resolving this complaint. ",
-    "Please assess the customer's request. ",
-    "Here is a new purchase grievance. ",
-    "Can you look into this issue? ",
-    "The customer has contacted support. ",
-    "Please review and recommend next steps. ",
-    "Please help with the following request. ",
-)
-
-_OUTCOMES = (
+# Scenario templates are kept separate from the five prompts exposed in the menu.
+_OUTCOME_CATALOG = (
     {
         "key": "eligible-replacement",
         "label": "Replacement recommendation",
@@ -33,7 +21,7 @@ _OUTCOMES = (
         "quantity": 1,
         "problem": "does not work",
         "deadline": True,
-        "initial": "The {product} on invoice {invoice} does not work. I want a replacement, quantity 1, delivered to 12 MG Road by 2025-06-13 at 17:00.",
+        "initial": "The {product} on invoice {invoice} does not work. I want a replacement, quantity 1, delivered to 12 MG Road by 2025-06-13 at 17:00 IST.",
         "response": "A canned test result recommends a replacement for the {product} on {invoice}. No purchase or delivery service was contacted.",
     },
     {
@@ -69,7 +57,7 @@ _OUTCOMES = (
         "quantity": 1,
         "problem": "has an intermittent fault",
         "deadline": True,
-        "initial": "The {product} on invoice {invoice} has an intermittent fault. Please assess a replacement and deliver it to 12 MG Road by 2025-06-13 at 17:00.",
+        "initial": "The {product} on invoice {invoice} has an intermittent fault. Please assess a replacement and deliver it to 12 MG Road by 2025-06-13 at 17:00 IST.",
         "response": "A canned test result routes the {product} on {invoice} to manual inspection before a remedy can be recommended.",
     },
     {
@@ -81,7 +69,7 @@ _OUTCOMES = (
         "quantity": 1,
         "problem": "is defective",
         "deadline": True,
-        "initial": "The {product} on invoice {invoice} is defective. Please recommend a replacement delivered to 12 MG Road by 2025-06-13 at 17:00.",
+        "initial": "The {product} on invoice {invoice} is defective. Please recommend a replacement delivered to 12 MG Road by 2025-06-13 at 17:00 IST.",
         "response": "A canned test result finds no replacement stock for the {product} on {invoice}. No stock was reserved.",
     },
     {
@@ -153,46 +141,187 @@ _OUTCOMES = (
         "follow_up": "SI-MULTI-QUIETPRO",
         "follow_up_response": "Canned reply received. A line item was selected for the {product} example; no invoice lookup was performed.",
     },
+    {
+        "key": "replacement-no-deadline",
+        "label": "Replacement without delivery deadline",
+        "invoice": "INV-4821",
+        "product": "Acme QuietPro headphones",
+        "request_type": "replacement",
+        "quantity": 1,
+        "problem": "the left earcup cuts out",
+        "deadline": False,
+        "initial": "The left earcup on the {product} from {invoice} keeps cutting out. Please check whether one replacement is appropriate.",
+        "response": "A canned test result records a replacement assessment for the {product} on {invoice}; no delivery deadline was requested.",
+    },
+    {
+        "key": "refund-intermittent-fault",
+        "label": "Refund for intermittent fault",
+        "invoice": "INV-REFUND",
+        "product": "Acme Refundable headphones",
+        "request_type": "refund",
+        "quantity": 1,
+        "problem": "the sound cuts in and out",
+        "deadline": False,
+        "initial": "The sound cuts in and out on the {product} from {invoice}. Please assess a refund for the one item.",
+        "response": "A canned test result records a refund assessment for the reported intermittent fault; no refund was issued.",
+    },
+    {
+        "key": "quantity-exceeds-purchase",
+        "label": "Requested quantity exceeds purchase",
+        "invoice": "INV-PARTIAL",
+        "product": "Acme QuietPro headphones",
+        "request_type": "replacement",
+        "quantity": 3,
+        "problem": "all three units are faulty",
+        "deadline": False,
+        "initial": "Three {product} units on {invoice} are faulty. Please assess replacements for all three units.",
+        "response": "A canned test result flags that the requested quantity must be checked against the purchased and previously resolved quantities.",
+    },
+    {
+        "key": "selected-multi-item",
+        "label": "Identify a specific item on a multi-item invoice",
+        "invoice": "INV-MULTI",
+        "product": "Acme QuietPro headphones",
+        "request_type": "replacement",
+        "quantity": 1,
+        "problem": "the QuietPro will not charge",
+        "deadline": False,
+        "initial": "On {invoice}, the Acme QuietPro headphones will not charge. Please assess a replacement for that model only.",
+        "response": "A canned test result records the requested QuietPro line item for review; no purchase lookup was performed.",
+    },
+    {
+        "key": "missing-quantity",
+        "label": "Missing replacement quantity",
+        "invoice": "INV-4821",
+        "product": "Acme QuietPro headphones",
+        "request_type": "replacement",
+        "quantity": None,
+        "problem": "the headphones will not power on",
+        "deadline": False,
+        "initial": "The {product} on {invoice} will not power on. The customer wants a replacement.",
+        "response": "A canned test result needs the requested replacement quantity before assessment.",
+        "clarification": {"question": "How many units should be considered for replacement?", "missing_fields": ["quantity"]},
+    },
+    {
+        "key": "missing-remedy",
+        "label": "Clarify refund or replacement",
+        "invoice": "INV-4821",
+        "product": "Acme QuietPro headphones",
+        "request_type": None,
+        "quantity": 1,
+        "problem": "the headband is cracked",
+        "deadline": False,
+        "initial": "The headband on the {product} from {invoice} is cracked. The customer wants help with one unit.",
+        "response": "A canned test result needs the customer's preferred remedy before assessment.",
+        "clarification": {"question": "Would the customer prefer a refund assessment or a replacement?", "missing_fields": ["request_type"]},
+    },
+    {
+        "key": "missing-address",
+        "label": "Missing replacement delivery address",
+        "invoice": "INV-4821",
+        "product": "Acme QuietPro headphones",
+        "request_type": "replacement",
+        "quantity": 1,
+        "problem": "the headphones arrived damaged",
+        "deadline": True,
+        "address": None,
+        "initial": "The {product} on {invoice} arrived damaged. Please assess one replacement and deliver it by 2025-06-13 at 17:00.",
+        "response": "A canned test result needs a delivery address before fulfilment can be assessed.",
+        "clarification": {"question": "What address should the replacement be delivered to?", "missing_fields": ["delivery_address"]},
+    },
+    {
+        "key": "invalid-invoice",
+        "label": "Invoice number needs correction",
+        "invoice": "INV-NOT-FOUND",
+        "product": "Acme QuietPro headphones",
+        "request_type": "replacement",
+        "quantity": 1,
+        "problem": "the headphones are defective",
+        "deadline": False,
+        "initial": "The {product} on invoice {invoice} is defective. Please assess a replacement for one unit.",
+        "response": "A canned test result could not match the invoice to demo purchase records; verify the invoice number before continuing.",
+        "clarification": {"question": "Could you confirm the invoice number? I could not find that invoice in the demo records.", "missing_fields": ["invoice_id"]},
+        "follow_up": "INV-4821",
+        "follow_up_response": "Canned reply received. The corrected invoice was recorded; no purchase lookup was performed.",
+    },
+    {
+        "key": "partial-resolution-refund",
+        "label": "Refund request after a prior replacement",
+        "invoice": "INV-PARTIAL",
+        "product": "Acme QuietPro headphones",
+        "request_type": "refund",
+        "quantity": 1,
+        "problem": "the issue remains after a prior replacement",
+        "deadline": False,
+        "initial": "The {product} on {invoice} still has the same fault after a prior replacement. Please assess a refund for one unit.",
+        "response": "A canned test result flags the previous resolution for staff review before recommending a refund.",
+    },
+    {
+        "key": "deadline-before-date",
+        "label": "Clarify an ambiguous delivery deadline",
+        "invoice": "INV-LATE",
+        "product": "Acme SlowShip headphones",
+        "request_type": "replacement",
+        "quantity": 1,
+        "problem": "the casing is damaged",
+        "deadline": False,
+        "initial": "The {product} on {invoice} has a damaged casing. Please replace one unit and deliver it before the holiday.",
+        "response": "A canned test result needs the exact date and cutoff time meant by 'before the holiday'.",
+        "clarification": {"question": "What exact date and cutoff time does 'before the holiday' mean?", "missing_fields": ["delivery_requirement.latest_delivery_at"]},
+        "follow_up": "By 2025-06-13 at 17:00",
+        "follow_up_response": "Canned reply received. The requested deadline was recorded; no delivery service was contacted.",
+    },
+)
+
+_CURATED_OUTCOME_KEYS = (
+    "eligible-replacement",
+    "refund-assessment",
+    "outside-policy-window",
+    "manual-inspection",
+    "no-stock",
+)
+_OUTCOMES = tuple(
+    outcome for outcome in _OUTCOME_CATALOG if outcome["key"] in _CURATED_OUTCOME_KEYS
 )
 
 
 def _build_examples() -> list[dict[str, Any]]:
     examples: list[dict[str, Any]] = []
     for outcome in _OUTCOMES:
-        for wording in _WORDING_VARIANTS:
-            number = len(examples) + 1
-            invoice = outcome["invoice"]
-            product = outcome["product"]
-            formatted = {"product": product, "invoice": invoice, "number": number}
-            complaint = wording + outcome["initial"].format(**formatted)
-            request = empty_request()
-            request.update({
-                "request_type": outcome["request_type"],
-                "invoice_id": invoice,
-                "product_description": product,
-                "reported_problem": outcome["problem"],
-                "quantity": outcome["quantity"],
-            })
-            if outcome.get("deadline"):
-                request["delivery_requirement"] = {
-                    "original_text": "by 2025-06-13 at 17:00",
-                    "latest_delivery_at": "2025-06-13T17:00:00+05:30",
-                }
-                request["delivery_address"] = "12 MG Road"
-            response = "FAST TEST HARNESS — " + outcome["response"].format(**formatted)
-            follow_up_response = outcome.get("follow_up_response")
-            if follow_up_response:
-                follow_up_response = "FAST TEST HARNESS — " + follow_up_response.format(**formatted)
-            examples.append({
-                "id": f"example-{number:03d}",
-                "name": f"{number:03d} · {outcome['label']} · {product.title()}",
-                "complaint": complaint,
-                "request": request,
-                "response": response,
-                "clarification": copy.deepcopy(outcome.get("clarification")),
-                "follow_up": outcome.get("follow_up", "").format(**formatted) if outcome.get("follow_up") else None,
-                "follow_up_response": follow_up_response,
-            })
+        number = len(examples) + 1
+        invoice = outcome["invoice"]
+        product = outcome["product"]
+        formatted = {"product": product, "invoice": invoice, "number": number}
+        complaint = outcome["initial"].format(**formatted)
+        request = empty_request()
+        request.update({
+            "request_type": outcome["request_type"],
+            "invoice_id": invoice,
+            "product_description": product,
+            "reported_problem": outcome["problem"],
+            "quantity": outcome["quantity"],
+        })
+        if outcome.get("deadline"):
+            deadline_text = outcome.get("deadline_text", "by 2025-06-13 at 17:00 IST")
+            request["delivery_requirement"] = {
+                "original_text": deadline_text,
+                "latest_delivery_at": "2025-06-13T17:00:00+05:30",
+            }
+            request["delivery_address"] = outcome.get("address", "12 MG Road")
+        response = "FAST TEST HARNESS — " + outcome["response"].format(**formatted)
+        follow_up_response = outcome.get("follow_up_response")
+        if follow_up_response:
+            follow_up_response = "FAST TEST HARNESS — " + follow_up_response.format(**formatted)
+        examples.append({
+            "id": f"example-{number:03d}",
+            "name": f"{number:03d} · {outcome['label']} · {product.title()}",
+            "complaint": complaint,
+            "request": request,
+            "response": response,
+            "clarification": copy.deepcopy(outcome.get("clarification")),
+            "follow_up": outcome.get("follow_up", "").format(**formatted) if outcome.get("follow_up") else None,
+            "follow_up_response": follow_up_response,
+        })
     return examples
 
 

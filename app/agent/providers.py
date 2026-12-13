@@ -46,11 +46,11 @@ class OllamaProvider:
                 "type": "function",
                 "function": {
                     "name": name,
-                    "description": context["tool_descriptions"][name],
-                    "parameters": schema,
+                    "description": description,
+                    "parameters": TOOL_PARAMETER_SCHEMAS[name],
                 },
             }
-            for name, schema in TOOL_PARAMETER_SCHEMAS.items()
+            for name, description in context["tool_descriptions"].items()
         ]
         state = {
             "case_id": context["case_id"],

@@ -4,7 +4,7 @@
 
 A purchase grievance system helps a customer report a problem with something they bought—such as a faulty, damaged, missing, or incorrect item—and helps support staff investigate it. It gathers the relevant purchase and product details, checks prior resolutions and applicable policy, and assesses possible next steps such as a refund or replacement. In this project, the system uses an AI agent to coordinate that investigation, while application rules and local business-service data verify the facts. The result is a recommendation for review, not an automatically executed transaction.
 
-A local, agentic decision-support demo for investigating purchase complaints. It uses Ollama for language understanding and agent decisions, a small REST backend for authoritative demo facts, and a dashboard/API for case management. It recommends what should happen; it does **not** issue refunds, reserve stock, or place orders.
+A local, agentic decision-support demo for investigating purchase complaints. It supports Ollama, OpenAI API-key, and ChatGPT-plan inference, plus a small REST backend for authoritative demo facts and a dashboard/API for case management. It recommends what should happen; it does **not** issue refunds, reserve stock, or place orders.
 
 This README is a guided tour: first run the system, then follow one complaint through the model, tools, REST services, validation, and persistence.
 
@@ -140,7 +140,7 @@ There are two local HTTP services. The **Grievance API** is the app’s user-fac
 | `GET /` | Dashboard |
 | `GET /health` or `GET /api/health` | App health and provider mode |
 | `GET /api/config` | Active provider/model configuration |
-| `GET /api/scenarios` | List the 100 example complaints |
+| `GET /api/scenarios` | List the 5 curated example complaints |
 | `POST /api/cases` | Start a live investigation with `{"complaint":"..."}`; in test-harness mode, select an `example_id` instead |
 | `POST /api/cases/{case_id}/messages` | Send a reply/clarification as `{"message":"..."}` |
 | `GET /api/cases` | List persisted cases |
@@ -176,22 +176,38 @@ The simulator uses seeded in-process fixtures and a demo clock/policy. It is des
 
 ## 6. Configuration and the fast harness
 
-The default provider is live local Ollama. Configuration is read when the app starts, so stop and restart the app after changing environment variables. Common settings:
+The default provider is live local Ollama. Configuration is read when the app starts, so stop and restart the app after changing environment variables. Select `ollama`, `openai`, or `chatgpt` with `GRIEVANCE_PROVIDER`; the `test-harness` remains available for scripted UI checks.
+
+For the OpenAI API-key provider, set `GRIEVANCE_PROVIDER=openai`, `OPENAI_API_KEY`, and `OPENAI_MODEL`. API usage is billed separately from ChatGPT subscriptions.
+
+For ChatGPT-plan sign-in, set `GRIEVANCE_PROVIDER=chatgpt`. Start the dashboard on `127.0.0.1` at the configured `APP_PORT`, click **Continue with ChatGPT**, and approve the requested plan usage in the browser. The app stores renewable credentials in `CHATGPT_CREDENTIALS_PATH` (default `./runtime/chatgpt-auth.json`, which is ignored by Git). Set `CHATGPT_MODEL` to a model slug available to the signed-in account; leave it empty to use the first account-visible model. `GET /api/auth/chatgpt/models` lists available slugs after sign-in. No API key is used for this provider.
+
+Install the added authentication dependency after updating the environment:
+
+```powershell
+python -m pip install -r requirements.txt
+```
+
+Common settings:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `GRIEVANCE_PROVIDER` | `ollama` | `ollama` for real model/tool orchestration; `test-harness` for scripted UI checks |
+| `GRIEVANCE_PROVIDER` | `ollama` | `ollama`, `openai`, or `chatgpt` for model orchestration; `test-harness` for scripted UI checks |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Local Ollama server |
 | `OLLAMA_MODEL` | `qwen3:1.7b` | Model used for extraction and agent actions |
 | `OLLAMA_TIMEOUT_SECONDS` | `180` | Per-model-call timeout |
+| `OPENAI_API_KEY` / `OPENAI_MODEL` | unset | API key and model for the separately billed OpenAI API provider |
+| `CHATGPT_MODEL` | first available model | Optional model slug for ChatGPT-plan sign-in |
+| `CHATGPT_CREDENTIALS_PATH` | `./runtime/chatgpt-auth.json` | Local renewable ChatGPT sign-in credentials; keep outside version control |
 | `BACKEND_BASE_URL` | `http://127.0.0.1:8001` | Conventional simulator base URL |
 | `APP_DATABASE_PATH` | `./runtime/grievance.db` | SQLite database path |
 | `MAX_MODEL_TURNS` | `18` | Model actions allowed per case |
 | `MAX_TOOL_CALLS` | `24` | Tool calls allowed per case |
+| `MAX_REPEATED_OPERATIONS` | `2` | Last-resort duplicate-operation guard; successful investigations advance through distinct runtime-approved steps |
 | `MAX_ELAPSED_SECONDS` | `300` | Cumulative processing time allowed per case |
 | `DEMO_NOW` | `2025-06-09T09:00:00+05:30` | Fixed demo time used by policy checks |
 
-The **Example complaint** menu has 100 prompts generated from seeded scenario families and wording variations. In the default Ollama mode, these prompts still go through real extraction, model-selected actions, registered tools, and the local simulator; they are not canned answers. To test only dashboard mechanics without waiting for inference, the explicit `test-harness` provider returns scripted responses and skips both Ollama and the backend. That mode is not an agent test and does not verify business facts.
+The **Example complaint** menu has 5 complete prompts backed by seeded demo invoices: an eligible replacement, refund assessment, outside-policy request, manual-inspection case, and no-stock replacement. In a live provider mode, they go through real extraction, staged model actions, registered tools, and the local simulator. The app checks simulator health before starting a live case, stops after transient backend failure, and never retries a completed or failed lookup through another search path. To test only dashboard mechanics without waiting for inference, the explicit `test-harness` provider returns scripted responses and skips both the model and backend. That mode is not an agent test and does not verify business facts.
 
 To start the fast harness in the dashboard terminal, stop the running app with `Ctrl+C` and use:
 
@@ -211,7 +227,8 @@ Environment variables set in a PowerShell terminal override values loaded from `
 
 ## 7. Where to read the implementation
 
-- `app/agent/providers.py` — Ollama `/api/chat` requests, structured JSON extraction, and parsing of one model-selected tool call/action.
+- `app/agent/openai_provider.py` — shared Responses API provider for OpenAI API-key and ChatGPT-plan inference.
+- `app/agent/chatgpt_auth.py` — ChatGPT sign-in, token refresh, model listing, and local credential storage.
 - `app/agent/runtime.py` — the single agent loop, case resumption, tool execution, retries/limits, and persistence coordination.
 - `app/agent/instructions.py` — instructions for the resolution agent.
 - `app/agent/evidence.py` and `app/contracts/validation.py` — evidence-backed completion and runtime validation.

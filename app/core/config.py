@@ -28,6 +28,11 @@ class Settings:
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen3:1.7b"
     ollama_timeout_seconds: float = 180.0
+    openai_api_key: str = ""
+    openai_model: str = ""
+    chatgpt_model: str = ""
+    chatgpt_credentials_path: str = "./runtime/chatgpt-auth.json"
+    app_port: int = 8000
     database_path: str = "./runtime/grievance.db"
     backend_base_url: str = "http://127.0.0.1:8001"
     rest_timeout_seconds: float = 3.0
@@ -42,13 +47,18 @@ class Settings:
     def from_env(cls) -> "Settings":
         load_dotenv_file()
         provider = os.getenv("GRIEVANCE_PROVIDER", "ollama").strip().lower()
-        if provider not in {"ollama", "test-harness"}:
-            raise ValueError("GRIEVANCE_PROVIDER must be ollama or test-harness")
+        if provider not in {"ollama", "openai", "chatgpt", "test-harness"}:
+            raise ValueError("GRIEVANCE_PROVIDER must be ollama, openai, chatgpt, or test-harness")
         settings = cls(
             provider=provider,
             ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/"),
             ollama_model=os.getenv("OLLAMA_MODEL", "qwen3:1.7b").strip(),
             ollama_timeout_seconds=float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180")),
+            openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+            openai_model=os.getenv("OPENAI_MODEL", "").strip(),
+            chatgpt_model=os.getenv("CHATGPT_MODEL", "").strip(),
+            chatgpt_credentials_path=os.getenv("CHATGPT_CREDENTIALS_PATH", "./runtime/chatgpt-auth.json"),
+            app_port=int(os.getenv("APP_PORT", "8000")),
             database_path=os.getenv("APP_DATABASE_PATH", "./runtime/grievance.db"),
             backend_base_url=os.getenv("BACKEND_BASE_URL", "http://127.0.0.1:8001").rstrip("/"),
             rest_timeout_seconds=float(os.getenv("REST_TIMEOUT_SECONDS", "3")),

@@ -38,17 +38,28 @@ async function initialize() {
   try {
     const [config, scenarioData] = await Promise.all([api("/api/config"), api("/api/scenarios")]);
     testHarness = Boolean(config.test_harness);
+    const providerLabels = { ollama: "OLLAMA", openai: "OPENAI API", chatgpt: "CHATGPT PLAN" };
     $("providerBadge").textContent = testHarness
       ? `FAST TEST HARNESS · ${config.example_count} EXAMPLES`
-      : `OLLAMA · ${config.model || "LOCAL"}`;
+      : `${providerLabels[config.provider] || config.provider.toUpperCase()}${config.model ? ` · ${config.model}` : ""}`;
     $("providerBadge").classList.toggle("live-mode", !testHarness);
-    $("serviceLabel").textContent = testHarness ? "Canned responses · no model or backend calls" : "Local Ollama · local business data";
+    const signInButton = $("chatgptSignIn");
+    signInButton.classList.toggle("hidden", config.provider !== "chatgpt");
+    if (config.provider === "chatgpt") {
+      signInButton.dataset.connected = String(config.connected);
+      signInButton.textContent = config.connected ? `Disconnect ChatGPT${config.account ? ` · ${config.account}` : ""}` : "Continue with ChatGPT";
+      $("serviceLabel").textContent = config.connected ? "ChatGPT plan · local business data" : "Sign in to enable ChatGPT plan usage";
+    } else {
+      $("serviceLabel").textContent = testHarness
+        ? "Canned responses · no model or backend calls"
+        : config.provider === "openai" ? "OpenAI API · local business data" : "Local Ollama · local business data";
+    }
     $("policyEyebrow").textContent = testHarness ? "TEST ONLY · NOT VERIFIED" : "RECOMMENDATION ONLY";
     $("policyText").textContent = testHarness
       ? "This mode returns scripted examples for fast UI/workflow checks. Results are canned, not purchase or policy decisions."
       : "This desk investigates and recommends. It does not issue refunds, reserve stock, or place replacement orders.";
     $("scenarioLabel").textContent = testHarness ? "Example complaint · canned response" : "Example complaint";
-    $("scenarioFooter").textContent = testHarness ? "100 canned examples · no inference" : "Business data · Asia/Kolkata";
+    $("scenarioFooter").textContent = testHarness ? `${config.example_count} curated examples · no inference` : "Business data · Asia/Kolkata";
     scenarios = scenarioData.scenarios || [];
     for (const scenario of scenarios) {
       const option = document.createElement("option");
@@ -229,6 +240,16 @@ $("caseSelect").addEventListener("change", (event) => selectCase(event.target.va
 $("newCaseButton").addEventListener("click", showCompose);
 $("refreshCases").addEventListener("click", () => refreshCases().catch((error) => toast(error.message)));
 $("loadScenario").addEventListener("click", loadScenario);
+$("chatgptSignIn").addEventListener("click", () => {
+  if ($("chatgptSignIn").dataset.connected === "true") {
+    api("/api/auth/chatgpt", { method: "DELETE" })
+      .then(() => initialize())
+      .then(() => toast("ChatGPT account disconnected."))
+      .catch((error) => toast(error.message));
+    return;
+  }
+  window.location.assign("/api/auth/chatgpt/start");
+});
 $("complaintInput").addEventListener("input", () => {
   if (selectedExampleId) {
     selectedExampleId = null;

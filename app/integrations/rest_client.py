@@ -23,6 +23,9 @@ class BackendClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
+    def health(self) -> ServiceResult:
+        return self.request("GET", "/health")
+
     def request(self, method: str, path: str, params: dict | None = None, body: dict | None = None) -> ServiceResult:
         url = self.base_url + path
         if params:
