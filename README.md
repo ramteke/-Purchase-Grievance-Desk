@@ -204,7 +204,7 @@ Common settings:
 | `MAX_MODEL_TURNS` | `18` | Model actions allowed per case |
 | `MAX_TOOL_CALLS` | `24` | Tool calls allowed per case |
 | `MAX_REPEATED_OPERATIONS` | `2` | Last-resort duplicate-operation guard; successful investigations advance through distinct runtime-approved steps |
-| `MAX_ELAPSED_SECONDS` | `300` | Cumulative processing time allowed per case |
+| `MAX_ELAPSED_SECONDS` | `300` | Cumulative processing time allowed per case (the checked-in `.env.example` uses a shorter 20-second value) |
 | `DEMO_NOW` | `2025-06-09T09:00:00+05:30` | Fixed demo time used by policy checks |
 
 The **Example complaint** menu has 5 complete prompts backed by seeded demo invoices: an eligible replacement, refund assessment, outside-policy request, manual-inspection case, and no-stock replacement. In a live provider mode, they go through real extraction, staged model actions, registered tools, and the local simulator. The app checks simulator health before starting a live case, stops after transient backend failure, and never retries a completed or failed lookup through another search path. To test only dashboard mechanics without waiting for inference, the explicit `test-harness` provider returns scripted responses and skips both the model and backend. That mode is not an agent test and does not verify business facts.
@@ -241,4 +241,4 @@ Environment variables set in a PowerShell terminal override values loaded from `
 
 ## Safety boundary
 
-The model may investigate, ask for missing details, and recommend. Application validation decides whether the response can be accepted, based on verified observations. The simulator only returns demo facts and estimates. This application performs no refund, stock reservation, replacement order, or delivery commitment. No OpenAI API key, cloud model endpoint, or cloud sign-in is used.
+The model may investigate, ask for missing details, and recommend. Application validation decides whether the response can be accepted, based on verified observations. The simulator only returns demo facts and estimates. This application performs no refund, stock reservation, replacement order, or delivery commitment. In the default Ollama configuration, inference runs locally. If configured, the OpenAI API-key and ChatGPT-plan providers send model requests to OpenAI; the ChatGPT-plan provider also performs browser-based sign-in and stores renewable credentials at the configured local credentials path.
