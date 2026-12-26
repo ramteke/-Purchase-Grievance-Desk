@@ -4,6 +4,34 @@ let scenarios = [];
 let testHarness = false;
 let selectedExampleId = null;
 
+function newIdempotencyKey() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return [...bytes].map((value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+async function idempotencyKeyFor(scope, payload) {
+  let fingerprint;
+  try {
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(payload)));
+    fingerprint = [...new Uint8Array(bytes)].map((value) => value.toString(16).padStart(2, "0")).join("");
+  } catch { return newIdempotencyKey(); }
+  const storageKey = `purchase-grievance-idempotency:${scope}`;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(storageKey) || "null");
+    if (saved?.fingerprint === fingerprint && typeof saved.key === "string") return saved.key;
+    const key = newIdempotencyKey();
+    sessionStorage.setItem(storageKey, JSON.stringify({ fingerprint, key }));
+    return key;
+  } catch {
+    return newIdempotencyKey();
+  }
+}
+
+function clearIdempotencyKey(scope) {
+  try { sessionStorage.removeItem(`purchase-grievance-idempotency:${scope}`); } catch { /* Browser storage can be unavailable. */ }
+}
+
 function safeText(value) {
   if (value === null || value === undefined || value === "") return "—";
   if (typeof value === "object") return JSON.stringify(value);
@@ -38,7 +66,7 @@ async function initialize() {
   try {
     const [config, scenarioData] = await Promise.all([api("/api/config"), api("/api/scenarios")]);
     testHarness = Boolean(config.test_harness);
-    const providerLabels = { ollama: "OLLAMA", openai: "OPENAI API", chatgpt: "CHATGPT PLAN" };
+    const providerLabels = { ollama: "OLLAMA", openai: "OPENAI API", chatgpt: "CHATGPT PLAN", deterministic: "DETERMINISTIC · NO MODEL" };
     $("providerBadge").textContent = testHarness
       ? `FAST TEST HARNESS · ${config.example_count} EXAMPLES`
       : `${providerLabels[config.provider] || config.provider.toUpperCase()}${config.model ? ` · ${config.model}` : ""}`;
@@ -53,6 +81,9 @@ async function initialize() {
       $("serviceLabel").textContent = testHarness
         ? "Canned responses · no model or backend calls"
         : config.provider === "openai" ? "OpenAI API · local business data" : "Local Ollama · local business data";
+    if (!testHarness && config.provider === "deterministic") {
+      $("serviceLabel").textContent = "Deterministic rules · no model calls · local business data";
+    }
     }
     $("policyEyebrow").textContent = testHarness ? "TEST ONLY · NOT VERIFIED" : "RECOMMENDATION ONLY";
     $("policyText").textContent = testHarness
@@ -101,7 +132,9 @@ async function startCase() {
   try {
     const payload = { complaint };
     if (testHarness) payload.example_id = selectedExampleId;
-    const result = await api("/api/cases", { method: "POST", body: JSON.stringify(payload) });
+    const idempotencyKey = await idempotencyKeyFor("create", payload);
+    const result = await api("/api/cases", { method: "POST", headers: { "Idempotency-Key": idempotencyKey }, body: JSON.stringify(payload) });
+    clearIdempotencyKey("create");
     activeCaseId = result.case_id;
     await renderCase(result);
     await refreshCases();
@@ -116,7 +149,13 @@ async function sendMessage() {
   if (!message) return;
   $("sendMessage").disabled = true;
   try {
-    const result = await api(`/api/cases/${encodeURIComponent(activeCaseId)}/messages`, { method: "POST", body: JSON.stringify({ message }) });
+    const payload = { message };
+    const idempotencyScope = `message:${activeCaseId}`;
+    const idempotencyKey = await idempotencyKeyFor(idempotencyScope, payload);
+    const result = await api(`/api/cases/${encodeURIComponent(activeCaseId)}/messages`, {
+      method: "POST", headers: { "Idempotency-Key": idempotencyKey }, body: JSON.stringify(payload),
+    });
+    clearIdempotencyKey(idempotencyScope);
     $("messageInput").value = "";
     await renderCase(result);
     await refreshCases();
@@ -196,6 +235,7 @@ async function renderCase(item) {
   const pill = $("statusPill");
   pill.textContent = (item.status || "IN_PROGRESS").replaceAll("_", " ");
   pill.className = `status-pill ${status}`;
+  $("resumeCase").classList.toggle("hidden", !["IN_PROGRESS", "FAILED"].includes(item.status));
   const conversation = $("conversation");
   conversation.replaceChildren();
   for (const entry of item.conversation || []) addBubble(conversation, entry.role === "user" ? "user" : "assistant", entry.content);
@@ -207,18 +247,42 @@ async function renderCase(item) {
   renderTrace(traceData.events || []);
 }
 
+async function resumeCase() {
+  if (!activeCaseId) return;
+  const idempotencyScope = `resume:${activeCaseId}`;
+  const idempotencyKey = await idempotencyKeyFor(idempotencyScope, { case_id: activeCaseId });
+  $("resumeCase").disabled = true;
+  try {
+    const result = await api(`/api/cases/${encodeURIComponent(activeCaseId)}/resume`, {
+      method: "POST", headers: { "Idempotency-Key": idempotencyKey }, body: JSON.stringify({}),
+    });
+    clearIdempotencyKey(idempotencyScope);
+    await renderCase(result);
+    await refreshCases();
+    $("caseSelect").value = activeCaseId;
+  } catch (error) { toast(error.message); }
+  finally { $("resumeCase").disabled = false; }
+}
+
 function renderTrace(events) {
   const list = $("traceList");
   list.replaceChildren();
   $("traceCount").textContent = `${events.length} events`;
   for (const event of events) {
     const row = make("div", "trace-event");
+    row.append(make("span", "sequence", String(event.sequence).padStart(2, "0")));
     row.append(make("span", "time", new Date(event.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })));
     const detail = make("div", "");
     detail.append(make("strong", "", event.summary));
+    const metadata = [];
+    if (event.duration_ms !== null && event.duration_ms !== undefined) metadata.push(`${event.duration_ms} ms`);
+    if (event.details?.attempts) metadata.push(`${event.details.attempts} attempt${event.details.attempts === 1 ? "" : "s"}`);
+    if (event.details?.outcome) metadata.push(event.details.outcome);
+    if (event.details?.operation_id) metadata.push(`operation ${event.details.operation_id}`);
+    if (metadata.length) detail.append(make("p", "trace-metadata", metadata.join(" · ")));
     const serialized = JSON.stringify(event.details || {});
     if (serialized && serialized !== "{}") detail.append(make("p", "", serialized));
-    row.append(detail, make("span", "source", event.source));
+    row.append(detail, make("span", `source ${event.details?.outcome === "TEMPORARY_FAILURE" || event.details?.outcome === "INVALID_RESPONSE" ? "failure" : ""}`, event.source));
     list.append(row);
   }
 }
@@ -235,6 +299,7 @@ function loadScenario() {
 
 $("startCase").addEventListener("click", startCase);
 $("sendMessage").addEventListener("click", sendMessage);
+$("resumeCase").addEventListener("click", resumeCase);
 $("messageInput").addEventListener("keydown", (event) => { if (event.key === "Enter") sendMessage(); });
 $("caseSelect").addEventListener("change", (event) => selectCase(event.target.value));
 $("newCaseButton").addEventListener("click", showCompose);

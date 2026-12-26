@@ -57,7 +57,7 @@ _OUTCOME_CATALOG = (
         "quantity": 1,
         "problem": "has an intermittent fault",
         "deadline": True,
-        "initial": "The {product} on invoice {invoice} has an intermittent fault. Please assess a replacement and deliver it to 12 MG Road by 2025-06-13 at 17:00 IST.",
+        "initial": "The {product} on invoice {invoice} has an intermittent fault. Please assess a replacement, quantity 1, and deliver it to 12 MG Road by 2025-06-13 at 17:00 IST.",
         "response": "A canned test result routes the {product} on {invoice} to manual inspection before a remedy can be recommended.",
     },
     {
@@ -69,7 +69,7 @@ _OUTCOME_CATALOG = (
         "quantity": 1,
         "problem": "is defective",
         "deadline": True,
-        "initial": "The {product} on invoice {invoice} is defective. Please recommend a replacement delivered to 12 MG Road by 2025-06-13 at 17:00 IST.",
+        "initial": "The {product} on invoice {invoice} is defective. Please recommend a replacement, quantity 1, delivered to 12 MG Road by 2025-06-13 at 17:00 IST.",
         "response": "A canned test result finds no replacement stock for the {product} on {invoice}. No stock was reserved.",
     },
     {

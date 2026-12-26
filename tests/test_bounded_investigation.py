@@ -1,18 +1,25 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import copy
+import asyncio
+import json
+import os
+import sqlite3
 
 import pytest
 
+from app.agent.chatgpt_auth import ChatGPTAuth
+from app.agent.deterministic_provider import DeterministicProvider
 from app.agent.runtime import GrievanceRuntime
 from app.agent.providers import ModelAction
 from app.core.clock import parse_datetime
 from app.core.config import Settings
+from app.contracts.validation import operation_fingerprint
 from app.integrations.rest_client import ServiceResult
 from app.integrations.tools import ToolRegistry
 from app.simulator import backend as simulator
 from app.simulator.fixtures import PRODUCTS, PURCHASES, product_copy, purchase_copy, resolutions_copy
-from app.storage.store import CaseStore
+from app.storage.store import CaseStore, IdempotencyConflict
 from app.test_harness import EXAMPLES, create_case
 
 
@@ -293,7 +300,10 @@ def test_all_five_live_workflows_finish_without_external_model_calls(tmp_path):
     results = [runtime.create_case(example["complaint"]) for example in EXAMPLES]
 
     assert len(results) == 5
-    assert all(result["status"] == "COMPLETED" for result in results), [result["final"] for result in results]
+    assert all(result["status"] == "COMPLETED" for result in results), [
+        (example["id"], result["status"], result["final"]["message"], result["final"]["unresolved_issues"])
+        for example, result in zip(EXAMPLES, results)
+    ]
     for result in results:
         tool_names = [item["tool_name"] for item in store.observations(result["case_id"])]
         assert len(tool_names) == len(set(tool_names))
@@ -311,3 +321,257 @@ def test_repeat_after_all_evidence_is_rejected_without_repeating_backend_lookup(
     purchases = [item for item in store.observations(result["case_id"]) if item["tool_name"] == "get_purchase"]
     assert len(purchases) == 1
     assert result["counters"]["invalid_tool_calls"] == 1
+
+
+def test_deterministic_provider_runs_live_tool_path_without_model_calls(tmp_path):
+    store = CaseStore(str(tmp_path / "deterministic.db"))
+    runtime = GrievanceRuntime(store, DeterministicProvider(), FixtureBackend(), Settings(provider="deterministic"))
+    results = [runtime.create_case(example["complaint"]) for example in EXAMPLES]
+    assert all(result["status"] == "COMPLETED" for result in results), [
+        (example["id"], result["status"], result["final"]["message"], result["final"]["unresolved_issues"])
+        for example, result in zip(EXAMPLES, results)
+    ]
+    for result in results:
+        assert result["counters"]["model_turns"] == 0
+        assert result["counters"]["agent_turns"] > 0
+        assert {event["source"] for event in store.trace(result["case_id"])} >= {"deterministic_parser", "deterministic_planner"}
+        assert {item["tool_name"] for item in store.observations(result["case_id"])} >= {
+            "get_purchase", "get_product_details", "get_previous_resolutions", "check_eligibility",
+        }
+
+
+def test_deterministic_mode_accepts_structured_request_facts_without_parser_guessing(tmp_path):
+    store = CaseStore(str(tmp_path / "structured-deterministic.db"))
+    runtime = GrievanceRuntime(store, DeterministicProvider(), FixtureBackend(), Settings(provider="deterministic"))
+    request = {
+        "invoice_id": "INV-4821", "request_type": "replacement", "product_description": "headphones",
+        "product_id": None, "reported_problem": "The headphones do not work.", "quantity": 1,
+        "delivery_requirement": {"original_text": "by 2025-06-13 at 17:00 IST", "latest_delivery_at": "2025-06-13T17:00:00+05:30"},
+        "delivery_address": "12 MG Road",
+    }
+    result = runtime.create_case("Structured request supplied by a support form.", structured_request=request)
+    assert result["status"] == "COMPLETED", result["final"]
+    assert result["counters"]["model_turns"] == 0
+
+
+def test_deterministic_clarification_continues_the_same_case(tmp_path):
+    store = CaseStore(str(tmp_path / "deterministic-clarification.db"))
+    runtime = GrievanceRuntime(store, DeterministicProvider(), FixtureBackend(), Settings(provider="deterministic"))
+    first = runtime.create_case("The headphones are broken. I want a replacement, quantity 1.")
+    assert first["status"] == "NEEDS_INFORMATION"
+    assert "invoice number" in first["pending_question"]["question"].lower()
+    completed = runtime.message(first["case_id"], "The invoice is INV-4821.", "deterministic-reply-key-001")
+    assert completed["case_id"] == first["case_id"]
+    assert completed["status"] == "COMPLETED", completed["final"]
+    assert len(store.list_cases()) == 1
+
+
+def test_explicit_resume_retries_failed_read_after_backend_recovers(tmp_path):
+    class ToggleBackend(FixtureBackend):
+        failing = True
+
+        def request(self, method, path, params=None, body=None):
+            if self.failing and path == "/purchases":
+                return ServiceResult(False, 503, {"error": {"code": "SERVICE_UNAVAILABLE", "message": "temporary"}}, transient=True)
+            return super().request(method, path, params, body)
+
+    backend = ToggleBackend()
+    store = CaseStore(str(tmp_path / "resume.db"))
+    runtime = GrievanceRuntime(store, DeterministicProvider(), backend,
+                               Settings(provider="deterministic", max_retries=0))
+    failed = runtime.create_case(EXAMPLES[0]["complaint"])
+    assert failed["status"] == "FAILED"
+    assert any(item["outcome"] == "TEMPORARY_FAILURE" for item in store.observations(failed["case_id"]))
+
+    backend.failing = False
+    resumed = runtime.resume_case(failed["case_id"], "resume-case-key-0001")
+    assert resumed["status"] == "COMPLETED", resumed["final"]
+    assert len([item for item in store.observations(failed["case_id"])
+                if item["tool_name"] == "get_purchase" and item["succeeded"]]) == 1
+    assert any(item["event_type"] == "retryable_evidence_invalidated" for item in store.trace(failed["case_id"]))
+
+
+def test_explicit_resume_retries_only_cleared_transient_evidence(tmp_path):
+    class ToggleBackend(FixtureBackend):
+        failing = True
+
+        def request(self, method, path, params=None, body=None):
+            if self.failing and path == "/purchases":
+                return ServiceResult(False, 503, {"error": {"code": "SERVICE_UNAVAILABLE", "message": "temporary"}}, transient=True)
+            return super().request(method, path, params, body)
+
+    backend = ToggleBackend()
+    store = CaseStore(str(tmp_path / "resume.db"))
+    runtime = GrievanceRuntime(store, DeterministicProvider(), backend, Settings(provider="deterministic", max_retries=0))
+    failed = runtime.create_case(EXAMPLES[0]["complaint"])
+    assert failed["status"] == "FAILED"
+    assert any(not item["succeeded"] and item["outcome"] == "TEMPORARY_FAILURE" for item in store.observations(failed["case_id"]))
+
+    backend.failing = False
+    resumed = runtime.resume_case(failed["case_id"], "resume-case-key-0001")
+    assert resumed["status"] == "COMPLETED", resumed["final"]
+    assert len([item for item in store.observations(failed["case_id"]) if item["tool_name"] == "get_purchase" and item["succeeded"]]) == 1
+    assert any(item["event_type"] == "retryable_evidence_invalidated" for item in store.trace(failed["case_id"]))
+
+
+def test_case_and_clarification_idempotency(tmp_path):
+    store = CaseStore(str(tmp_path / "idempotency.db"))
+    runtime = GrievanceRuntime(store, FixtureProvider(), FixtureBackend(), Settings())
+    complaint = EXAMPLES[0]["complaint"]
+    first = runtime.create_case(complaint, "create-case-key-001")
+    replay = runtime.create_case(complaint, "create-case-key-001")
+    assert replay["case_id"] == first["case_id"]
+    assert len(store.list_cases()) == 1
+    with pytest.raises(IdempotencyConflict):
+        runtime.create_case(complaint + " Different request.", "create-case-key-001")
+    reply = runtime.message(first["case_id"], complaint, "case-message-key-001")
+    replayed_reply = runtime.message(first["case_id"], complaint, "case-message-key-001")
+    assert reply["case_id"] == replayed_reply["case_id"]
+    assert len(store.get_case(first["case_id"])["conversation"]) == 2
+
+
+def test_persisted_case_lock_and_state_transition_history(tmp_path):
+    store = CaseStore(str(tmp_path / "lock.db"))
+    store.create_case("PG-LOCK-1", "Synthetic complaint", {})
+    assert store.acquire_case_lock("PG-LOCK-1", "worker-1", 30)
+    assert not store.acquire_case_lock("PG-LOCK-1", "worker-2", 30)
+    store.release_case_lock("PG-LOCK-1", "worker-1")
+    store.update_case("PG-LOCK-1", status="NEEDS_INFORMATION")
+    assert any(event["event_type"] == "case_state_transition" for event in store.trace("PG-LOCK-1"))
+    with pytest.raises(ValueError, match="cannot transition"):
+        store.update_case("PG-LOCK-1", status="COMPLETED")
+
+
+def test_evidence_correction_deactivates_but_preserves_operation_history(tmp_path):
+    store = CaseStore(str(tmp_path / "invalidated-operation.db"))
+    store.create_case("PG-INVALIDATE-1", "Synthetic complaint", {})
+    arguments = {"invoice_id": "INV-4821"}
+    fingerprint = operation_fingerprint("get_purchase", arguments)
+    store.add_observation("PG-INVALIDATE-1", "obs-1", "purchase", "get_purchase", arguments,
+                          {"purchase": {}}, True,
+                          {"operation_id": "call-1", "outcome": "SUCCESS", "source": "fixture",
+                           "observed_at": store.now(), "attempts": 1})
+    store.add_operation("PG-INVALIDATE-1", fingerprint, "get_purchase", "call-1",
+                        {"observation_id": "obs-1", "ok": True})
+    assert store.operation_count("PG-INVALIDATE-1", fingerprint) == 1
+    assert store.invalidate_observations("PG-INVALIDATE-1", {"purchase"}, "invoice changed") == 1
+    assert store.operation_count("PG-INVALIDATE-1", fingerprint) == 0
+    with store.connect() as connection:
+        operation = connection.execute("SELECT invalidated FROM operations WHERE call_id='call-1'").fetchone()
+    assert operation["invalidated"] == 1
+
+
+def test_invalid_successful_service_payload_is_not_accepted_as_tool_evidence():
+    class MalformedBackend:
+        base_url = "http://127.0.0.1:8001"
+
+        def request(self, method, path, params=None, body=None):
+            return ServiceResult(True, 200, {"purchase": {"invoice_id": "INV-4821", "items": []}})
+
+    result = ToolRegistry(MalformedBackend()).invoke("get_purchase", {"invoice_id": "INV-4821"},
+        {"invoice_id": "INV-4821"}, None, [], operation_id="tool-call-1")
+    assert not result.ok
+    assert result.outcome == "INVALID_RESPONSE"
+    assert result.error_code == "INVALID_TOOL_RESULT"
+    assert result.operation_id == "tool-call-1"
+
+
+def test_trace_redaction_and_record_retention_are_configurable(tmp_path):
+    path = str(tmp_path / "retention.db")
+    store = CaseStore(path)
+    store.create_case("PG-TRACE-1", "Complaint includes INV-4821 at 12 MG Road", {})
+    store.add_trace("PG-TRACE-1", "sample", "test", "Checked invoice INV-4821", {
+        "invoice_id": "INV-4821", "customer_id": "CUS-123", "delivery_address": "12 MG Road",
+        "access_token": "secret-token", "assessed_amount_paise": 12345, "safe": "preserved",
+    })
+    event = store.trace("PG-TRACE-1")[-1]
+    assert event["summary"] == "Checked invoice [redacted invoice]"
+    assert event["details"]["invoice_id"] == "[redacted]"
+    assert event["details"]["delivery_address"] == "[redacted]"
+    assert event["details"]["assessed_amount_paise"] == "[redacted]"
+    assert event["details"]["safe"] == "preserved"
+    with store.connect() as conn:
+        conn.execute("UPDATE cases SET record_created_at='2000-01-01T00:00:00+00:00' WHERE case_id='PG-TRACE-1'")
+        conn.execute("UPDATE trace_events SET retention_created_at='2000-01-01T00:00:00+00:00' WHERE case_id='PG-TRACE-1'")
+    trace_store = CaseStore(path, trace_retention_days=1)
+    assert trace_store.trace("PG-TRACE-1") == []
+    assert trace_store.get_case("PG-TRACE-1") is not None
+    case_store = CaseStore(path, case_retention_days=1)
+    assert case_store.get_case("PG-TRACE-1") is None
+
+
+def test_legacy_case_and_trace_survive_additive_schema_migration(tmp_path):
+    path = tmp_path / "legacy.db"
+    connection = sqlite3.connect(path)
+    connection.executescript("""
+        CREATE TABLE cases(case_id TEXT PRIMARY KEY,status TEXT NOT NULL,request_json TEXT NOT NULL,selected_item_json TEXT,
+            conversation_json TEXT NOT NULL,history_json TEXT NOT NULL,pending_question_json TEXT,counters_json TEXT NOT NULL,
+            findings_json TEXT,final_json TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE observations(observation_id TEXT PRIMARY KEY,case_id TEXT NOT NULL,kind TEXT NOT NULL,tool_name TEXT NOT NULL,
+            arguments_json TEXT NOT NULL,result_json TEXT NOT NULL,succeeded INTEGER NOT NULL,created_at TEXT NOT NULL);
+        CREATE TABLE trace_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,case_id TEXT NOT NULL,event_type TEXT NOT NULL,
+            source TEXT NOT NULL,summary TEXT NOT NULL,details_json TEXT NOT NULL,duration_ms INTEGER,created_at TEXT NOT NULL);
+        CREATE TABLE operations(sequence INTEGER PRIMARY KEY AUTOINCREMENT,case_id TEXT NOT NULL,fingerprint TEXT NOT NULL,
+            tool_name TEXT NOT NULL,call_id TEXT NOT NULL,result_json TEXT NOT NULL,created_at TEXT NOT NULL);
+        INSERT INTO cases(case_id,status,request_json,conversation_json,history_json,counters_json,created_at,updated_at)
+            VALUES('PG-LEGACY-1','COMPLETED','{}','[]','[]','{}','2025-06-09T09:00:00+05:30','2025-06-09T09:00:00+05:30');
+        INSERT INTO trace_events(case_id,event_type,source,summary,details_json,created_at)
+            VALUES('PG-LEGACY-1','final_outcome','application','Previous recommendation','{}','2025-06-09T09:00:00+05:30');
+    """)
+    connection.close()
+    store = CaseStore(str(path))
+    assert store.get_case("PG-LEGACY-1")["status"] == "COMPLETED"
+    assert store.trace("PG-LEGACY-1")[0]["summary"] == "Previous recommendation"
+    with store.connect() as migrated:
+        migrations = [row[0] for row in migrated.execute("SELECT migration_id FROM schema_migrations ORDER BY migration_id")]
+        columns = {row["name"] for row in migrated.execute("PRAGMA table_info(observations)")}
+    assert migrations == ["001_initial_schema", "002_operations_and_retention"]
+    assert {"operation_id", "outcome", "observed_at", "attempts"} <= columns
+
+
+def test_chatgpt_credentials_are_dpapi_protected_and_legacy_migration_fails_closed(tmp_path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("ChatGPT credentials use Windows DPAPI")
+    import app.agent.chatgpt_auth as auth_module
+
+    credentials = {"access_token": "test-access-secret", "refresh_token": "test-refresh-secret", "expires_at": 9999999999}
+    path = tmp_path / "chatgpt-auth.json"
+    auth = ChatGPTAuth(str(path), 8000)
+    auth._save(credentials)
+    assert "test-access-secret" not in path.read_text(encoding="utf-8")
+    assert auth._load() == credentials
+    legacy = tmp_path / "legacy-auth.json"
+    legacy.write_text(json.dumps(credentials), encoding="utf-8")
+    monkeypatch.setattr(auth_module, "_protect_credentials", lambda _value: (_ for _ in ()).throw(RuntimeError("DPAPI unavailable")))
+    with pytest.raises(RuntimeError, match="Saved ChatGPT credentials cannot be read"):
+        ChatGPTAuth(str(legacy), 8000)._load()
+    assert json.loads(legacy.read_text(encoding="utf-8")) == credentials
+
+
+def test_mcp_sdk_tool_discovery_and_in_memory_invocation(tmp_path):
+    from mcp import Client
+    from app.mcp_server import create_mcp_server
+
+    store = CaseStore(str(tmp_path / "mcp.db"))
+    runtime = GrievanceRuntime(store, FixtureProvider(), FixtureBackend(), Settings())
+    server = create_mcp_server(runtime, store)
+
+    async def exercise():
+        async with Client(server, raise_exceptions=True) as client:
+            tools = await client.list_tools()
+            result = await client.call_tool("start_purchase_grievance", {
+                "complaint": EXAMPLES[0]["complaint"], "idempotency_key": "mcp-case-key-0001",
+            })
+            replay = await client.call_tool("start_purchase_grievance", {
+                "complaint": EXAMPLES[0]["complaint"], "idempotency_key": "mcp-case-key-0001",
+            })
+            return tools, result, replay
+
+    tools, result, replay = asyncio.run(exercise())
+    names = {item.name for item in tools.tools}
+    assert {"start_purchase_grievance", "submit_grievance_clarification", "resume_grievance_case",
+            "get_grievance_case", "list_grievance_cases"} <= names
+    assert not result.is_error
+    assert result.structured_content["case_id"] == replay.structured_content["case_id"]
+    assert result.structured_content["status"] == "COMPLETED"
+    assert result.structured_content["trace"]

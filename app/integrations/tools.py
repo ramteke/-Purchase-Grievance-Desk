@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import time
+import uuid
 from typing import Any, Callable
 
 from .rest_client import BackendClient
 from ..contracts.schemas import TOOL_PARAMETER_SCHEMAS
-from ..contracts.validation import ValidationError, validate_tool_arguments, validate_tool_prerequisites
+from ..contracts.validation import ValidationError, validate_tool_arguments, validate_tool_prerequisites, validate_tool_result
 
 
 TOOL_DESCRIPTIONS = {
@@ -25,6 +28,30 @@ class ToolResult:
     data: dict
     transient: bool = False
     status_code: int = 200
+    operation_id: str = ""
+    effect: str = "READ_ONLY"
+    source: str = "local-backend"
+    observed_at: str = ""
+    attempts: int = 1
+    duration_ms: int = 0
+    outcome: str = "SUCCESS"
+    error_code: str | None = None
+
+    def envelope(self) -> dict:
+        return {
+            "outcome": self.outcome,
+            "operation_id": self.operation_id,
+            "effect": self.effect,
+            "source": self.source,
+            "observed_at": self.observed_at,
+            "attempts": self.attempts,
+            "duration_ms": self.duration_ms,
+            "data": self.data,
+            "error_code": self.error_code,
+            "retryable": self.transient,
+            "retry_policy": "IMMEDIATE" if self.transient else "NONE",
+            "status_code": self.status_code,
+        }
 
 
 class ToolRegistry:
@@ -42,12 +69,35 @@ class ToolRegistry:
     def names(self) -> set[str]:
         return set(self._handlers)
 
-    def invoke(self, name: str, arguments: Any, request: dict, selected_item: dict | None, observations: list[dict]) -> ToolResult:
+    def invoke(self, name: str, arguments: Any, request: dict, selected_item: dict | None,
+               observations: list[dict], operation_id: str | None = None) -> ToolResult:
         if name not in self._handlers:
             raise ValidationError(f"unknown tool: {name}")
         args = validate_tool_arguments(name, arguments)
         validate_tool_prerequisites(name, args, request, selected_item, observations)
-        return self._handlers[name](args)
+        started = time.monotonic()
+        result = self._handlers[name](args)
+        if result.ok:
+            try:
+                result.data = validate_tool_result(name, result.data)
+            except ValidationError as exc:
+                result.ok = False
+                result.transient = False
+                result.status_code = 502
+                result.outcome = "INVALID_RESPONSE"
+                result.error_code = "INVALID_TOOL_RESULT"
+                result.data = {"error": {"code": result.error_code, "message": "Business service returned an invalid result."}, "issues": exc.issues}
+        else:
+            error = result.data.get("error", {}) if isinstance(result.data, dict) else {}
+            result.error_code = error.get("code") if isinstance(error, dict) else "BACKEND_FAILURE"
+            result.outcome = "TEMPORARY_FAILURE" if result.transient else (
+                "INVALID_RESPONSE" if result.status_code >= 500 else "BUSINESS_REJECTION"
+            )
+        result.operation_id = operation_id or "op-" + uuid.uuid4().hex
+        result.source = self.client.base_url
+        result.observed_at = datetime.now(timezone.utc).isoformat()
+        result.duration_ms = int((time.monotonic() - started) * 1000)
+        return result
 
     def _get_purchase(self, args: dict) -> ToolResult:
         r = self.client.request("GET", "/purchases", params={"invoice_id": args["invoice_id"]})

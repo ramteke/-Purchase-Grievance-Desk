@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 import time
 import uuid
@@ -11,6 +12,7 @@ from .evidence import authoritative_display, authoritative_message, validate_com
 from .instructions import AGENT_INSTRUCTIONS
 from .providers import OllamaProvider
 from .openai_provider import ChatGPTPlanProvider, OpenAIAPIProvider
+from .deterministic_provider import DeterministicProvider
 from ..integrations.rest_client import BackendClient
 from ..storage.store import CaseStore
 from ..integrations.tools import TOOL_DESCRIPTIONS, ToolRegistry
@@ -19,6 +21,7 @@ from ..contracts.validation import (
     merge_request,
     operation_fingerprint,
     validate_agent_response,
+    validate_request,
     validate_tool_arguments,
     validate_tool_prerequisites,
 )
@@ -37,9 +40,24 @@ class GrievanceRuntime:
         with self._locks_guard:
             return self._locks.setdefault(case_id, threading.Lock())
 
-    def create_case(self, complaint: str) -> dict:
-        if not isinstance(complaint, str) or not complaint.strip():
-            raise ValidationError("complaint is required")
+    def create_case(self, complaint: str, idempotency_key: str | None = None,
+                    structured_request: dict | None = None) -> dict:
+        if not isinstance(complaint, str) or not complaint.strip() or len(complaint) > 8000:
+            raise ValidationError("complaint must contain 1 to 8000 characters")
+        complaint = complaint.strip()
+        initial_request = self._normalize_structured_request(structured_request) if structured_request is not None else self._blank_request()
+        if structured_request is not None and getattr(self.provider, "mode", None) != "deterministic":
+            raise ValidationError("structured_request is available only in deterministic mode")
+        if idempotency_key is None:
+            return self._create_case(complaint, initial_request=initial_request,
+                                     skip_extraction=structured_request is not None)
+        payload = {"complaint": complaint, "structured_request": initial_request if structured_request is not None else None}
+        return self.run_idempotent("create_case", idempotency_key, payload,
+                                   lambda: self._create_case(complaint, idempotency_key, initial_request,
+                                                             structured_request is not None))
+
+    def _create_case(self, complaint: str, idempotency_key: str | None = None,
+                     initial_request: dict | None = None, skip_extraction: bool = False) -> dict:
         health = self.tools.client.health()
         if not health.ok or health.data.get("status") != "ok":
             raise RuntimeError(
@@ -47,38 +65,95 @@ class GrievanceRuntime:
                 "Start the simulator before creating a live investigation."
             )
         case_id = "PG-" + uuid.uuid4().hex[:12].upper()
-        case = self.store.create_case(case_id, complaint.strip(), self._blank_request())
-        return self._run(case_id, complaint.strip(), initial=True)
+        case = self.store.create_case(case_id, complaint.strip(), initial_request or self._blank_request(), idempotency_key)
+        return self._run(case_id, complaint.strip(), initial=True, idempotency_key=idempotency_key,
+                         skip_extraction=skip_extraction)
+
+    def _normalize_structured_request(self, value: dict) -> dict:
+        validate_request(value, allow_partial=True)
+        normalized = self._blank_request()
+        for key, item in value.items():
+            if key == "delivery_requirement":
+                normalized[key].update(copy.deepcopy(item))
+            else:
+                normalized[key] = copy.deepcopy(item)
+        validate_request(normalized, allow_partial=True)
+        return normalized
+
+    def run_idempotent(self, scope: str, key: str, payload: dict, action: Any) -> dict:
+        if not isinstance(key, str) or not 8 <= len(key) <= 200:
+            raise ValidationError("Idempotency-Key must contain 8 to 200 characters")
+        lease_seconds = self.settings.max_elapsed_seconds + self.settings.ollama_timeout_seconds + 120
+        replay = self.store.begin_idempotent_request(key, scope, payload, lease_seconds)
+        if replay is not None:
+            case_id = replay.get("_case_id_replay") if isinstance(replay, dict) else None
+            return self._public_case(case_id) if case_id else replay
+        try:
+            result = action()
+            self.store.complete_idempotent_request(key, result)
+            return result
+        except Exception:
+            self.store.fail_idempotent_request(key)
+            raise
 
     @staticmethod
     def _blank_request() -> dict:
         from ..contracts.schemas import empty_request
         return empty_request()
 
-    def message(self, case_id: str, message: str) -> dict:
-        if not isinstance(message, str) or not message.strip():
-            raise ValidationError("message is required")
+    def message(self, case_id: str, message: str, idempotency_key: str | None = None) -> dict:
+        if not isinstance(message, str) or not message.strip() or len(message) > 2000:
+            raise ValidationError("message must contain 1 to 2000 characters")
         if self.store.get_case(case_id) is None:
             raise KeyError(case_id)
-        return self._run(case_id, message.strip(), initial=False)
+        message = message.strip()
+        if idempotency_key is None:
+            return self._run(case_id, message, initial=False)
+        return self.run_idempotent("case_message:" + case_id, idempotency_key,
+                                   {"case_id": case_id, "message": message},
+                                   lambda: self._run(case_id, message, initial=False, idempotency_key=idempotency_key))
 
-    def _run(self, case_id: str, message: str, initial: bool) -> dict:
+    def resume_case(self, case_id: str, idempotency_key: str) -> dict:
+        case = self.store.get_case(case_id)
+        if case is None:
+            raise KeyError(case_id)
+        if case["status"] not in {"IN_PROGRESS", "FAILED"}:
+            raise ValidationError("Only interrupted or failed cases can be resumed")
+        return self.run_idempotent("case_resume:" + case_id, idempotency_key, {"case_id": case_id},
+                                   lambda: self._run(case_id, "", initial=False, append_user=False,
+                                                     retry_failed_operations=True,
+                                                     idempotency_key=idempotency_key))
+
+    def _run(self, case_id: str, message: str, initial: bool, idempotency_key: str | None = None,
+             append_user: bool = True, retry_failed_operations: bool = False,
+             skip_extraction: bool = False) -> dict:
         lock = self._case_lock(case_id)
         if not lock.acquire(blocking=False):
             raise RuntimeError("This case is already being processed")
+        owner_token = uuid.uuid4().hex
+        lease_seconds = (self.settings.max_elapsed_seconds + self.settings.ollama_timeout_seconds + 60)
+        if not self.store.acquire_case_lock(case_id, owner_token, lease_seconds):
+            lock.release()
+            raise RuntimeError("This case is already being processed by another worker")
         started = time.monotonic()
         validation_feedback: list[dict] = []
         try:
+            if retry_failed_operations:
+                self.store.invalidate_retryable_observations(case_id)
             case = self.store.get_case(case_id)
             if case is None:
                 raise KeyError(case_id)
             previous_outcome = case.get("final")
             cumulative_elapsed_before_run = float(case["counters"].get("elapsed_seconds", 0))
-            if not initial:
-                self.store.append_conversation(case_id, "user", message)
+            if not initial and append_user:
+                if idempotency_key:
+                    self.store.append_idempotent_message(case_id, message, idempotency_key)
+                else:
+                    self.store.append_conversation(case_id, "user", message)
             try:
                 extraction_started = time.monotonic()
-                extracted = self.provider.extract_request(message, case["request"], case["conversation"])
+                extracted = (case["request"] if skip_extraction else
+                             self.provider.extract_request(message, case["request"], case["conversation"]))
                 merged, changed = merge_request(case["request"], extracted)
                 if changed:
                     self._invalidate_changed(case_id, changed)
@@ -86,7 +161,8 @@ class GrievanceRuntime:
                 case = self.store.get_case(case_id)
                 selected = self._resolve_selection(message, merged, case)
                 self.store.update_case(case_id, request=merged, selected_item=selected, status="IN_PROGRESS", pending_question=None, final=None, findings=None)
-                self.store.add_trace(case_id, "extraction", "model", "Structured request extracted and validated", {
+                provider_source = "deterministic_parser" if getattr(self.provider, "mode", None) == "deterministic" else "model"
+                self.store.add_trace(case_id, "extraction", provider_source, "Structured request extracted and validated", {
                     "request": merged, "changed_fields": sorted(changed),
                 }, int((time.monotonic() - extraction_started) * 1000))
             except Exception as exc:
@@ -99,7 +175,7 @@ class GrievanceRuntime:
                 counters["elapsed_seconds"] = cumulative_elapsed_before_run + elapsed
                 # Cumulative wall-time is per run; model/tool counts persist across all clarifications.
                 self.store.update_case(case_id, counters=counters)
-                if counters.get("model_turns", 0) >= self.settings.max_model_turns or counters["elapsed_seconds"] > self.settings.max_elapsed_seconds:
+                if counters.get("agent_turns", counters.get("model_turns", 0)) >= self.settings.max_model_turns or counters["elapsed_seconds"] > self.settings.max_elapsed_seconds:
                     return self._terminal(case_id, "ESCALATED", "Investigation limits were reached. A staff member should continue the review.", ["Execution limit reached"])
                 observations = self.store.observations(case_id)
                 allowed_tools = self._allowed_tools(case, observations)
@@ -114,7 +190,9 @@ class GrievanceRuntime:
                     "tool_descriptions": {name: TOOL_DESCRIPTIONS[name] for name in allowed_tools},
                     "validation_feedback": validation_feedback,
                 }
-                counters["model_turns"] = counters.get("model_turns", 0) + 1
+                counters["agent_turns"] = counters.get("agent_turns", counters.get("model_turns", 0)) + 1
+                if getattr(self.provider, "mode", None) != "deterministic":
+                    counters["model_turns"] = counters.get("model_turns", 0) + 1
                 self.store.update_case(case_id, counters=counters)
                 turn_started = time.monotonic()
                 try:
@@ -122,8 +200,10 @@ class GrievanceRuntime:
                 except Exception as exc:
                     self.store.add_trace(case_id, "model_error", "model", "Model response failed", {"error": str(exc)}, int((time.monotonic() - turn_started) * 1000))
                     return self._terminal(case_id, "FAILED", f"Model processing failed: {exc}", [str(exc)])
-                self.store.add_trace(case_id, "model_action", "model", f"Model selected {action.kind}", {
-                    "kind": action.kind, "value": action.value, "allowed_tools": sorted(allowed_tools),
+                decision_source = "deterministic_planner" if getattr(self.provider, "mode", None) == "deterministic" else "model"
+                self.store.add_trace(case_id, "model_action", decision_source, f"Investigation planner selected {action.kind}", {
+                    "mode": getattr(self.provider, "mode", "model"), "kind": action.kind,
+                    "value": action.value, "allowed_tools": sorted(allowed_tools),
                 }, int((time.monotonic() - turn_started) * 1000))
                 if action.kind == "select_item":
                     self.store.update_case(case_id, selected_item=action.value)
@@ -168,7 +248,10 @@ class GrievanceRuntime:
                 return self._terminal(case_id, "FAILED", "The model returned an unsupported action.", [f"Unknown action kind: {action.kind}"])
             return self._terminal(case_id, "ESCALATED", "The model-turn limit was reached.", ["Model-turn limit reached"])
         finally:
-            lock.release()
+            try:
+                self.store.release_case_lock(case_id, owner_token)
+            finally:
+                lock.release()
 
     @staticmethod
     def _has_observation(observations: list[dict], tool_name: str, arguments: dict, succeeded: bool) -> bool:
@@ -252,6 +335,9 @@ class GrievanceRuntime:
         invoice_id = request.get("invoice_id")
         if not invoice_id:
             return "A case cannot be completed before its invoice number is confirmed"
+        delivery_requirement = request.get("delivery_requirement") or {}
+        if delivery_requirement.get("original_text") and not delivery_requirement.get("latest_delivery_at"):
+            return "A case cannot assess a stated delivery deadline until its date and time are confirmed"
         if not self._has_observation(observations, "get_purchase", {"invoice_id": invoice_id}, True):
             return "A case cannot be completed without a successful purchase lookup for the current invoice"
         selected = case.get("selected_item")
@@ -368,11 +454,17 @@ class GrievanceRuntime:
         operations[fingerprint] = operations.get(fingerprint, 0) + 1
         self.store.update_case(case_id, counters=counters)
         started = time.monotonic()
+        self.store.add_trace(case_id, "tool_call_started", "application", f"Started {name}", {
+            "operation_id": call_id, "tool_name": name, "effect": "READ_ONLY", "arguments": arguments,
+        })
         result = None
         handler_error = None
+        attempts = 0
         for attempt in range(self.settings.max_retries + 1):
+            attempts = attempt + 1
             try:
-                result = self.tools.invoke(name, arguments, case["request"], case["selected_item"], self.store.observations(case_id))
+                result = self.tools.invoke(name, arguments, case["request"], case["selected_item"],
+                                           self.store.observations(case_id), operation_id=call_id)
             except Exception as exc:
                 result = None
                 handler_error = str(exc)
@@ -381,17 +473,31 @@ class GrievanceRuntime:
             if not result.transient or attempt >= self.settings.max_retries:
                 data = result.data
                 break
+            self.store.add_trace(case_id, "tool_retry", "application", f"Retrying transient {name} failure", {
+                "operation_id": call_id, "tool_name": name, "attempt": attempt + 2,
+                "retry_limit": self.settings.max_retries + 1,
+            })
             counters = self.store.get_case(case_id)["counters"]
             counters["retries"] = counters.get("retries", 0) + 1
             self.store.update_case(case_id, counters=counters)
         else:
             data = {"error": {"code": "RETRY_LIMIT", "message": "Transient service retries exhausted"}}
         ok = bool(result and result.ok)
+        operation = result.envelope() if result else {
+            "operation_id": call_id, "outcome": "TEMPORARY_FAILURE", "effect": "READ_ONLY",
+            "source": self.tools.client.base_url, "observed_at": self.store.now(),
+            "attempts": attempts, "duration_ms": int((time.monotonic() - started) * 1000),
+            "error_code": "TOOL_HANDLER_ERROR", "retryable": False, "retry_policy": "NONE",
+        }
+        operation["attempts"] = attempts
+        operation["duration_ms"] = int((time.monotonic() - started) * 1000)
         observation_id = "obs-" + uuid.uuid4().hex[:12]
         kind = {"get_purchase": "purchase", "get_product_details": "product", "get_previous_resolutions": "previous_resolutions", "check_eligibility": "eligibility", "find_fulfilment_options": "fulfilment"}.get(name, "unknown")
-        self.store.add_observation(case_id, observation_id, kind, name, arguments, data, ok)
-        self.store.add_operation(case_id, fingerprint, name, call_id, {"observation_id": observation_id, "ok": ok, "result": data})
-        self.store.add_trace(case_id, "tool_call", "application", f"Executed {name} through local business-data REST service", {"call_id": call_id, "arguments": arguments}, int((time.monotonic() - started) * 1000))
+        self.store.add_observation(case_id, observation_id, kind, name, arguments, data, ok, operation)
+        self.store.add_operation(case_id, fingerprint, name, call_id, {"observation_id": observation_id, "ok": ok, "result": data, "operation": operation})
+        self.store.add_trace(case_id, "tool_call", "application", f"Executed {name} through local business-data REST service", {
+            "call_id": call_id, "tool_name": name, "arguments": arguments, **operation,
+        }, operation["duration_ms"])
         if name == "get_purchase" and ok:
             self._maybe_select_unambiguous(case_id)
         if result is not None and result.transient:
@@ -483,6 +589,8 @@ class GrievanceRuntime:
 def make_provider(settings: Any, chatgpt_auth: Any = None) -> Any:
     if settings.provider == "test-harness":
         return None
+    if settings.provider == "deterministic":
+        return DeterministicProvider()
     if settings.provider == "openai":
         return OpenAIAPIProvider(settings.openai_api_key, settings.openai_model, settings.ollama_timeout_seconds)
     if settings.provider == "chatgpt":

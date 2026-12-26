@@ -42,13 +42,15 @@ class Settings:
     max_repeated_operations: int = 2
     max_elapsed_seconds: float = 300.0
     demo_now: str = "2025-06-09T09:00:00+05:30"
+    case_retention_days: int = 0
+    trace_retention_days: int = 0
 
     @classmethod
     def from_env(cls) -> "Settings":
         load_dotenv_file()
         provider = os.getenv("GRIEVANCE_PROVIDER", "ollama").strip().lower()
-        if provider not in {"ollama", "openai", "chatgpt", "test-harness"}:
-            raise ValueError("GRIEVANCE_PROVIDER must be ollama, openai, chatgpt, or test-harness")
+        if provider not in {"ollama", "openai", "chatgpt", "deterministic", "test-harness"}:
+            raise ValueError("GRIEVANCE_PROVIDER must be ollama, openai, chatgpt, deterministic, or test-harness")
         settings = cls(
             provider=provider,
             ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/"),
@@ -68,5 +70,13 @@ class Settings:
             max_repeated_operations=int(os.getenv("MAX_REPEATED_OPERATIONS", "2")),
             max_elapsed_seconds=float(os.getenv("MAX_ELAPSED_SECONDS", "300")),
             demo_now=os.getenv("DEMO_NOW", "2025-06-09T09:00:00+05:30"),
+            case_retention_days=int(os.getenv("CASE_RETENTION_DAYS", "0")),
+            trace_retention_days=int(os.getenv("TRACE_RETENTION_DAYS", "0")),
         )
+        if not 0 <= settings.case_retention_days <= 36500 or not 0 <= settings.trace_retention_days <= 36500:
+            raise ValueError("CASE_RETENTION_DAYS and TRACE_RETENTION_DAYS must be between 0 and 36500")
+        if not 0.1 <= settings.ollama_timeout_seconds <= 600 or not 0.1 <= settings.rest_timeout_seconds <= 60:
+            raise ValueError("OLLAMA_TIMEOUT_SECONDS or REST_TIMEOUT_SECONDS is outside its supported range")
+        if settings.max_model_turns < 1 or settings.max_tool_calls < 1 or settings.max_retries < 0 or settings.max_repeated_operations < 1 or settings.max_elapsed_seconds <= 0:
+            raise ValueError("Investigation limits must be positive, with retries non-negative")
         return settings

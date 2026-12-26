@@ -113,6 +113,99 @@ def validate_tool_arguments(tool_name: str, arguments: Any) -> dict:
     return copy.deepcopy(arguments)
 
 
+def validate_tool_result(tool_name: str, value: Any) -> dict:
+    """Validate successful business-service results before recording evidence."""
+    if not isinstance(value, dict):
+        raise ValidationError(f"{tool_name} result must be an object")
+
+    def object_at(parent: dict, key: str) -> dict:
+        child = parent.get(key)
+        if not isinstance(child, dict):
+            raise ValidationError(f"{tool_name} result field {key} must be an object")
+        return child
+
+    if tool_name == "get_purchase":
+        purchase = object_at(value, "purchase")
+        if not _is_string(purchase.get("invoice_id")) or not isinstance(purchase.get("items"), list):
+            raise ValidationError("purchase result is missing invoice identity or item list")
+        payment = object_at(purchase, "payment")
+        if not _is_string(payment.get("status")) or not _is_string(payment.get("currency")):
+            raise ValidationError("purchase payment status or currency is invalid")
+        for item in purchase["items"]:
+            if not isinstance(item, dict) or not all(_is_string(item.get(key)) for key in ("sale_item_id", "product_id", "product_description")):
+                raise ValidationError("purchase result contains a malformed sale item")
+            if not _is_int(item.get("quantity_purchased")) or item["quantity_purchased"] < 1:
+                raise ValidationError("purchase result contains an invalid quantity")
+            if not _is_int(item.get("unit_price_paise")) or item["unit_price_paise"] < 0:
+                raise ValidationError("purchase result contains an invalid monetary value")
+    elif tool_name == "get_product_details":
+        product = object_at(value, "product")
+        if not _is_string(product.get("product_id")) or not _is_string(product.get("name")):
+            raise ValidationError("product result is missing its identity")
+        if not isinstance(product.get("replacement_supported"), bool) or not isinstance(product.get("inspection_required"), bool):
+            raise ValidationError("product result contains invalid policy flags")
+        fulfillment = product.get("fulfilment")
+        if not isinstance(fulfillment, dict) or not isinstance(fulfillment.get("stock_locations"), list):
+            raise ValidationError("product result contains invalid fulfilment facts")
+        for location in fulfillment["stock_locations"]:
+            if not isinstance(location, dict) or not _is_string(location.get("location_id")):
+                raise ValidationError("product stock location is malformed")
+            if not _is_int(location.get("available_quantity")) or location["available_quantity"] < 0:
+                raise ValidationError("product stock quantity is invalid")
+    elif tool_name == "get_previous_resolutions":
+        resolutions = value.get("resolutions")
+        if not isinstance(resolutions, list) or any(not isinstance(item, dict) for item in resolutions):
+            raise ValidationError("previous-resolution result must contain an object array")
+        for item in resolutions:
+            if not _is_string(item.get("resolution_id")) or not _is_string(item.get("status")):
+                raise ValidationError("previous-resolution entry is missing identity or status")
+            if not _is_int(item.get("quantity")) or item["quantity"] < 1:
+                raise ValidationError("previous-resolution quantity is invalid")
+    elif tool_name == "check_eligibility":
+        eligibility = object_at(value, "eligibility")
+        if eligibility.get("status") not in {"ELIGIBLE", "INELIGIBLE", "MANUAL_REVIEW"}:
+            raise ValidationError("eligibility status is invalid")
+        if not isinstance(eligibility.get("reasons"), list) or not all(isinstance(item, str) for item in eligibility["reasons"]):
+            raise ValidationError("eligibility reasons are invalid")
+        for key in ("invoice_id", "sale_item_id", "request_type"):
+            if not _is_string(eligibility.get(key)):
+                raise ValidationError(f"eligibility {key} is invalid")
+        for key in ("quantity", "remaining_eligible_quantity"):
+            if not _is_int(eligibility.get(key)) or eligibility[key] < 0:
+                raise ValidationError(f"eligibility {key} is invalid")
+        if eligibility["quantity"] < 1 or eligibility["request_type"] not in {"refund", "replacement"}:
+            raise ValidationError("eligibility remedy or requested quantity is invalid")
+        assessment = value.get("refund_assessment")
+        if assessment is not None:
+            if not isinstance(assessment, dict) or assessment.get("currency") != "INR":
+                raise ValidationError("refund assessment is invalid")
+            for key in ("gross_amount_paise", "deduction_paise", "assessed_amount_paise"):
+                if not _is_int(assessment.get(key)) or assessment[key] < 0:
+                    raise ValidationError(f"refund assessment {key} is invalid")
+            if assessment.get("disposition") not in {"SUPPORTED", "INELIGIBLE", "MANUAL_REVIEW"}:
+                raise ValidationError("refund assessment disposition is invalid")
+    elif tool_name == "find_fulfilment_options":
+        if not _is_string(value.get("product_id")) or not _is_string(value.get("delivery_address")):
+            raise ValidationError("fulfilment result is missing request identity")
+        if not _is_int(value.get("quantity")) or value["quantity"] < 1 or not isinstance(value.get("available"), bool):
+            raise ValidationError("fulfilment quantity or availability is invalid")
+        options = value.get("options")
+        if not isinstance(options, list):
+            raise ValidationError("fulfilment options must be an array")
+        for option in options:
+            if not isinstance(option, dict) or not _is_string(option.get("location_id")):
+                raise ValidationError("fulfilment option has invalid location identity")
+            if not _is_int(option.get("available_quantity")) or not isinstance(option.get("can_fulfil_quantity"), bool):
+                raise ValidationError("fulfilment option has invalid stock data")
+            if option["available_quantity"] < 0:
+                raise ValidationError("fulfilment stock quantity cannot be negative")
+            if not _is_string(option.get("estimated_delivery_at")) or parse_datetime(option["estimated_delivery_at"]) is None:
+                raise ValidationError("fulfilment option has invalid delivery estimate")
+    else:
+        raise ValidationError(f"unknown tool result schema: {tool_name}")
+    return copy.deepcopy(value)
+
+
 def validate_tool_prerequisites(
     tool_name: str,
     arguments: dict,
@@ -161,6 +254,86 @@ def validate_tool_prerequisites(
             raise ValidationError("fulfilment quantity does not match the current request")
         if arguments["delivery_address"] != request.get("delivery_address"):
             raise ValidationError("fulfilment address does not match the current request")
+
+
+def validate_tool_result(tool_name: str, value: Any) -> dict:
+    """Validate a successful simulator payload before it becomes an observation."""
+    if not isinstance(value, dict):
+        raise ValidationError(f"{tool_name} result must be an object")
+
+    def require_object(parent: dict, key: str, label: str) -> dict:
+        child = parent.get(key)
+        if not isinstance(child, dict):
+            raise ValidationError(f"{label}.{key} must be an object")
+        return child
+
+    if tool_name == "get_purchase":
+        purchase = require_object(value, "purchase", tool_name)
+        if not _is_string(purchase.get("invoice_id")) or not isinstance(purchase.get("items"), list):
+            raise ValidationError("purchase result has invalid invoice or line items")
+        payment = require_object(purchase, "payment", "purchase")
+        if not _is_string(payment.get("status")):
+            raise ValidationError("purchase payment status is invalid")
+        for item in purchase["items"]:
+            if not isinstance(item, dict) or not all(_is_string(item.get(key)) for key in ("sale_item_id", "product_id", "product_description")):
+                raise ValidationError("purchase contains an invalid sale item")
+            if not _is_int(item.get("quantity_purchased")) or item["quantity_purchased"] < 1:
+                raise ValidationError("purchase item quantity is invalid")
+        return copy.deepcopy(value)
+
+    if tool_name == "get_product_details":
+        product = require_object(value, "product", tool_name)
+        if not _is_string(product.get("product_id")) or not _is_string(product.get("name")):
+            raise ValidationError("product result is missing its identity")
+        if not isinstance(product.get("replacement_supported"), bool) or not isinstance(product.get("inspection_required"), bool):
+            raise ValidationError("product policy flags are invalid")
+        return copy.deepcopy(value)
+
+    if tool_name == "get_previous_resolutions":
+        resolutions = value.get("resolutions")
+        if not isinstance(resolutions, list) or any(not isinstance(item, dict) for item in resolutions):
+            raise ValidationError("previous-resolution result must contain a resolution array")
+        return copy.deepcopy(value)
+
+    if tool_name == "check_eligibility":
+        eligibility = require_object(value, "eligibility", tool_name)
+        if eligibility.get("status") not in {"ELIGIBLE", "INELIGIBLE", "MANUAL_REVIEW"}:
+            raise ValidationError("eligibility status is invalid")
+        if not isinstance(eligibility.get("reasons"), list) or not all(isinstance(item, str) for item in eligibility["reasons"]):
+            raise ValidationError("eligibility reasons must be a string array")
+        for field in ("invoice_id", "sale_item_id", "request_type"):
+            if not _is_string(eligibility.get(field)):
+                raise ValidationError(f"eligibility.{field} is invalid")
+        for field in ("quantity", "remaining_eligible_quantity"):
+            if not _is_int(eligibility.get(field)) or eligibility[field] < 0:
+                raise ValidationError(f"eligibility.{field} is invalid")
+        assessment = value.get("refund_assessment")
+        if assessment is not None:
+            if not isinstance(assessment, dict) or assessment.get("currency") != "INR":
+                raise ValidationError("refund assessment currency is invalid")
+            for field in ("gross_amount_paise", "deduction_paise", "assessed_amount_paise"):
+                if not _is_int(assessment.get(field)) or assessment[field] < 0:
+                    raise ValidationError(f"refund assessment {field} is invalid")
+        return copy.deepcopy(value)
+
+    if tool_name == "find_fulfilment_options":
+        if not _is_string(value.get("product_id")) or not _is_string(value.get("delivery_address")):
+            raise ValidationError("fulfilment result is missing request identity")
+        if not _is_int(value.get("quantity")) or value["quantity"] < 1 or not isinstance(value.get("available"), bool):
+            raise ValidationError("fulfilment result has invalid quantity or availability")
+        options = value.get("options")
+        if not isinstance(options, list):
+            raise ValidationError("fulfilment options must be an array")
+        for option in options:
+            if not isinstance(option, dict) or not _is_string(option.get("location_id")):
+                raise ValidationError("fulfilment option has invalid location identity")
+            if not _is_int(option.get("available_quantity")) or not isinstance(option.get("can_fulfil_quantity"), bool):
+                raise ValidationError("fulfilment option has invalid stock data")
+            if not _is_string(option.get("estimated_delivery_at")) or parse_datetime(option["estimated_delivery_at"]) is None:
+                raise ValidationError("fulfilment option has invalid delivery estimate")
+        return copy.deepcopy(value)
+
+    raise ValidationError(f"unknown tool result schema: {tool_name}")
 
 
 def validate_agent_response(value: Any, case_id: str) -> dict:
@@ -224,7 +397,7 @@ def merge_request(existing: dict | None, incoming: dict) -> tuple[dict, set[str]
     incoming = validate_extraction(incoming)
     merged = copy.deepcopy(existing) if existing else empty_request()
     if existing:
-        validate_request(merged)
+        validate_request(merged, allow_partial=True)
     changed: set[str] = set()
     for field in ("request_type", "invoice_id", "product_description", "product_id", "reported_problem", "quantity", "delivery_address"):
         new_value = incoming.get(field)
@@ -246,7 +419,8 @@ def merge_request(existing: dict | None, incoming: dict) -> tuple[dict, set[str]
             "latest_delivery_at": incoming_delivery.get("latest_delivery_at"),
         }
         changed.add("delivery_requirement")
-    validate_request(merged)
+    # Partial facts are valid while the same case is awaiting clarification.
+    validate_request(merged, allow_partial=True)
     return merged, changed
 
 

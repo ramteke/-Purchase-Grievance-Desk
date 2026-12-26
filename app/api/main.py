@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from typing import Any
+import uuid
 
 import html
 
@@ -14,19 +15,29 @@ from ..core.config import Settings
 from ..agent.runtime import GrievanceRuntime, make_provider
 from ..agent.chatgpt_auth import ChatGPTAuth
 from ..integrations.rest_client import BackendClient
-from ..storage.store import CaseStore
+from ..storage.store import CaseStore, IdempotencyConflict, OperationInProgress
 from ..contracts.validation import ValidationError
 from .. import test_harness
 
 settings = Settings.from_env()
 app_clock = FixedClock(parse_datetime(settings.demo_now))
-store = CaseStore(settings.database_path, app_clock)
+store = CaseStore(settings.database_path, app_clock, settings.case_retention_days, settings.trace_retention_days)
 chatgpt_auth = ChatGPTAuth(settings.chatgpt_credentials_path, settings.app_port) if settings.provider == "chatgpt" else None
 provider = make_provider(settings, chatgpt_auth)
 runtime = GrievanceRuntime(store, provider, BackendClient(settings.backend_base_url, settings.rest_timeout_seconds), settings)
 app = FastAPI(title="Purchase Grievance System", docs_url="/api/docs")
 STATIC_DIR = Path(__file__).parent.parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+def _with_case_lock(case_id: str, action):
+    owner = uuid.uuid4().hex
+    if not store.acquire_case_lock(case_id, owner, settings.max_elapsed_seconds + settings.ollama_timeout_seconds + 60):
+        raise OperationInProgress("This case is already being processed")
+    try:
+        return action()
+    finally:
+        store.release_case_lock(case_id, owner)
 
 
 async def read_json_object(request: Request) -> dict:
@@ -37,6 +48,17 @@ async def read_json_object(request: Request) -> dict:
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object")
     return data
+
+
+def read_idempotency_key(request: Request, body: dict) -> str | None:
+    header = request.headers.get("Idempotency-Key")
+    body_value = body.get("idempotency_key")
+    if header and body_value and header != body_value:
+        raise HTTPException(status_code=400, detail="Idempotency-Key header and body value do not match")
+    key = header or body_value
+    if key is not None and (not isinstance(key, str) or not 8 <= len(key) <= 200):
+        raise HTTPException(status_code=422, detail="Idempotency-Key must contain 8 to 200 characters")
+    return key
 
 
 @app.get("/")
@@ -60,12 +82,15 @@ def config() -> dict:
         model = settings.openai_model
     elif settings.provider == "chatgpt":
         model = settings.chatgpt_model or getattr(provider, "model", None) or None
+    elif settings.provider == "deterministic":
+        model = None
     return {
         "provider": settings.provider,
         "model": model,
         "connected": connected["connected"],
         "account": connected["email"],
         "test_harness": settings.provider == "test-harness",
+        "deterministic": settings.provider == "deterministic",
         "example_count": len(test_harness.EXAMPLES) if settings.provider == "test-harness" else 0,
         "demo_timezone": "Asia/Kolkata",
     }
@@ -125,18 +150,24 @@ def scenarios() -> dict:
 @app.post("/api/cases")
 async def create_case(request: Request) -> Any:
     body = await read_json_object(request)
+    idempotency_key = read_idempotency_key(request, body)
     if settings.provider == "test-harness":
         example_id = body.get("example_id")
         if not isinstance(example_id, str):
             raise HTTPException(status_code=422, detail="Choose a preloaded example complaint in fast test-harness mode")
         try:
-            return test_harness.create_case(store, example_id)
+            action = lambda: test_harness.create_case(store, example_id)
+            return runtime.run_idempotent("test_harness_create", idempotency_key, {"example_id": example_id}, action) if idempotency_key else action()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Test example not found") from exc
+        except (IdempotencyConflict, OperationInProgress) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
-        return runtime.create_case(body.get("complaint"))
+        return runtime.create_case(body.get("complaint"), idempotency_key, body.get("structured_request"))
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.issues) from exc
+    except (IdempotencyConflict, OperationInProgress) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -144,23 +175,46 @@ async def create_case(request: Request) -> Any:
 @app.post("/api/cases/{case_id}/messages")
 async def send_message(case_id: str, request: Request) -> Any:
     body = await read_json_object(request)
+    idempotency_key = read_idempotency_key(request, body)
     if settings.provider == "test-harness":
         try:
             message = body.get("message")
             if not isinstance(message, str) or not message.strip():
                 raise ValidationError("message is required")
-            return test_harness.respond_to_case(store, case_id, message.strip())
+            action = lambda: _with_case_lock(case_id, lambda: test_harness.respond_to_case(store, case_id, message.strip()))
+            return runtime.run_idempotent("test_harness_message:" + case_id, idempotency_key,
+                {"case_id": case_id, "message": message.strip()}, action) if idempotency_key else action()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Case not found") from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except OperationInProgress as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
-        return runtime.message(case_id, body.get("message"))
+        return runtime.message(case_id, body.get("message"), idempotency_key)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Case not found") from exc
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.issues) from exc
     except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/cases/{case_id}/resume")
+async def resume_case(case_id: str, request: Request) -> Any:
+    body = await read_json_object(request)
+    idempotency_key = read_idempotency_key(request, body)
+    if idempotency_key is None:
+        raise HTTPException(status_code=422, detail="Idempotency-Key is required to resume a case")
+    if settings.provider == "test-harness":
+        raise HTTPException(status_code=409, detail="The canned test harness does not resume live investigations")
+    try:
+        return runtime.resume_case(case_id, idempotency_key)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Case not found") from exc
+    except ValidationError as exc:
+        raise HTTPException(status_code=409, detail=exc.issues) from exc
+    except (IdempotencyConflict, OperationInProgress) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -180,7 +234,7 @@ def get_case(case_id: str) -> dict:
 def get_trace(case_id: str) -> dict:
     if store.get_case(case_id) is None:
         raise HTTPException(status_code=404, detail="Case not found")
-    return {"case_id": case_id, "events": store.trace(case_id), "observations": store.observations(case_id)}
+    return {"case_id": case_id, "events": store.trace(case_id)}
 
 
 @app.exception_handler(Exception)

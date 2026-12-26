@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import json
 import logging
@@ -16,6 +17,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
+from ctypes import wintypes
 
 AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
 TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
@@ -24,6 +26,64 @@ SCOPES = "openid profile email offline_access resource.invoke chatgpt.tokens.use
 ISSUER = "https://auth.openai.com"
 DISCOVERY_URL = f"{ISSUER}/.well-known/openid-configuration"
 LOGGER = logging.getLogger(__name__)
+_CREDENTIAL_PREFIX = "PG-DPAPI-v1:"
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+
+def _data_blob(value: bytes) -> tuple[_DataBlob, Any]:
+    buffer = ctypes.create_string_buffer(value, len(value))
+    blob = _DataBlob(len(value), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_byte)))
+    return blob, buffer
+
+
+def _protect_credentials(value: str) -> str:
+    """Protect serialized OAuth credentials for the current Windows user with DPAPI."""
+    if os.name != "nt":
+        raise RuntimeError("Protected ChatGPT credential storage requires Windows DPAPI")
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    source, source_buffer = _data_blob(value.encode("utf-8"))
+    entropy, entropy_buffer = _data_blob(b"PurchaseGrievanceAssistent.ChatGPT")
+    destination = _DataBlob()
+    crypt32.CryptProtectData.argtypes = [ctypes.POINTER(_DataBlob), wintypes.LPCWSTR, ctypes.POINTER(_DataBlob),
+                                         wintypes.LPVOID, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(_DataBlob)]
+    crypt32.CryptProtectData.restype = wintypes.BOOL
+    if not crypt32.CryptProtectData(ctypes.byref(source), "Purchase Grievance ChatGPT OAuth", ctypes.byref(entropy),
+                                    None, None, 0x1, ctypes.byref(destination)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        protected = ctypes.string_at(destination.pbData, destination.cbData)
+    finally:
+        kernel32.LocalFree(destination.pbData)
+        del source_buffer, entropy_buffer
+    return _CREDENTIAL_PREFIX + base64.b64encode(protected).decode("ascii")
+
+
+def _unprotect_credentials(value: str) -> str:
+    if os.name != "nt":
+        raise RuntimeError("Protected ChatGPT credential storage requires Windows DPAPI")
+    try:
+        encrypted = base64.b64decode(value[len(_CREDENTIAL_PREFIX):], validate=True)
+    except (ValueError, base64.binascii.Error) as exc:
+        raise RuntimeError("Saved ChatGPT credentials have an invalid protected format") from exc
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    source, source_buffer = _data_blob(encrypted)
+    entropy, entropy_buffer = _data_blob(b"PurchaseGrievanceAssistent.ChatGPT")
+    destination = _DataBlob()
+    crypt32.CryptUnprotectData.argtypes = [ctypes.POINTER(_DataBlob), ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(_DataBlob),
+                                           wintypes.LPVOID, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(_DataBlob)]
+    crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    if not crypt32.CryptUnprotectData(ctypes.byref(source), None, ctypes.byref(entropy), None, None, 0x1, ctypes.byref(destination)):
+        raise RuntimeError("Windows DPAPI could not decrypt ChatGPT credentials for this user")
+    try:
+        return ctypes.string_at(destination.pbData, destination.cbData).decode("utf-8")
+    finally:
+        kernel32.LocalFree(destination.pbData)
+        del source_buffer, entropy_buffer
 
 
 def _b64url(value: bytes) -> str:
@@ -180,14 +240,22 @@ class ChatGPTAuth:
         if not self.path.is_file():
             return None
         try:
-            value = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            raw = self.path.read_text(encoding="utf-8")
+            if raw.startswith(_CREDENTIAL_PREFIX):
+                value = json.loads(_unprotect_credentials(raw))
+            else:
+                # Migrate legacy plaintext only if protected replacement succeeds.
+                value = json.loads(raw)
+                if isinstance(value, dict):
+                    self._save(value)
+        except (OSError, json.JSONDecodeError, RuntimeError, ValueError) as exc:
             raise RuntimeError("Saved ChatGPT credentials cannot be read") from exc
         return value if isinstance(value, dict) else None
 
     def _save(self, credentials: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._write_private(self.path, json.dumps(credentials, ensure_ascii=False))
+        protected = _protect_credentials(json.dumps(credentials, ensure_ascii=False))
+        self._write_private(self.path, protected)
 
     @staticmethod
     def _write_private(path: Path, text: str) -> None:
